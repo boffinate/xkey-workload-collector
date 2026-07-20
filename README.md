@@ -1,0 +1,56 @@
+# `xkey` workload collector
+
+I'm building [an efficient replacement for Vinyl Cache/Varnish Cache's `xkey` VMOD](https://github.com/boffinate/libvmod-cachetag).
+
+At the moment it's using up to 80% less memory than `xkey`. I've got ideas to make it even more efficient, but to choose the right ones I need to know the shape of real-world workloads like:
+
+- how many tags objects carry
+- how many objects a tag reaches
+- how often broad purges occur
+- and how the live index uses memory.
+
+This collector is built to capture that information, and also captures expiry, eviction, input problems, and the mix of hard and soft purges. That lets me test optimizations against real workload shapes instead of guessing from synthetic benchmarks.
+
+This collector is standalone and works with both command families: Vinyl Cache's `vinylstat`, `vinylncsa`, and `vinyllog`, and Varnish Cache's `varnishstat`, `varnishncsa`, and `varnishlog`.
+
+The most useful workload collections you can provide are: a normal 24-hour period, a full week, and a known peak, import, or deployment window.
+
+```mermaid
+flowchart LR
+    Cache["Varnish Cache or Vinyl Cache"]
+    Stats["VSC counters\nMAIN.*, XKEY.*, storage, VMODs"]
+    VSL["VCL workload logs\nobject XID, tags, purge result"]
+    Expiry["ExpKill logs\nexpiry, LRU, replacement"]
+    Collector["Collector\nHMACs tags and object IDs"]
+    Trace["Shareable output\nsamples, events.jsonl, summary.json"]
+
+    Cache --> Stats --> Collector
+    Cache --> VSL --> Collector
+    Cache --> Expiry --> Collector
+    Collector --> Trace
+```
+
+## What the script collects
+
+At the interval you choose, the collector writes a complete JSON VSC snapshot. It includes the cache's `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters. Those snapshots show live object and key counts, index-memory gauges, eviction, and counter rates over time.
+
+If you add the small VCL snippet shown by `--print-vcl`, the collector also records cache fills, hard and soft purge requests with their reported match counts, and `ExpKill` removals where it can identify the object. It writes these results to `summary.json`:
+
+- tags per object and objects per tag;
+- exact tag-set reuse;
+- tag lengths and duplicate-token counts;
+- object bytes, TTL, grace, and keep;
+- keys and matched objects per purge, split by hard/soft mode;
+- observable removal reasons and observed lifetimes.
+
+The event trace follows tagged backend responses seen while the collector is running. It's not a complete cache inventory as `xkey` can't list the object-to-tag links that existed before collection started.
+
+## Privacy
+
+I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. Before it writes `events.jsonl`, the collector converts object IDs and tag strings to HMAC-SHA-256 identifiers. The result directory never contains URLs, raw tags, request headers, or the HMAC key.
+
+Unless you pass `--hmac-key-file`, the collector creates and reuses a protected key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. This makes repeated runs from the same account comparable. Keep that key, or any key supplied with `--hmac-key-file`, private. Please give the VSC snapshots a final sanity check before sharing: counter names can include instance, backend, or VMOD labels chosen by the operator.
+
+## Installation
+
+See [INSTALL.md](INSTALL.md) for prerequisites, VCL setup, collection, and sharing instructions.

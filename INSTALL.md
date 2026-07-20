@@ -1,0 +1,139 @@
+# Install and use
+
+## Requirements
+
+Run the collector on a host that can read the target cache instance's shared memory. You need:
+
+- Vinyl Cache: `vinylstat`, `vinylncsa`, and `vinyllog`; or Varnish Cache: `varnishstat`, `varnishncsa`, and `varnishlog`;
+- POSIX `sh`;
+- Python 3 with its standard library;
+- `openssl` or `/dev/urandom` when the collector generates a temporary HMAC key.
+
+Copy the whole directory to the cache host. Keep the collector and its Python helper executable:
+
+```sh
+scp -r xkey-workload-collector cache-host:/opt/
+ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workload.sh xkey_workload_trace.py'
+```
+
+You don't need to install any Python packages, restart the daemon, or replace the cache module.
+
+## Configure the optional event trace
+
+The collector can take VSC snapshots without any VCL changes. To collect object/tag and purge distributions as well (please!), first generate VCL logging for the header names used by the site:
+
+```sh
+cd /opt/xkey-workload-collector
+./collect-xkey-workload.sh --print-vcl --tag-header xkey --purge-header xkey-purge
+```
+
+Put the insert block in `vcl_backend_response`, before the backend tag header is removed. At every existing hard or soft `xkey` purge call, use the matching example block instead, but keep the site's existing authorization checks and response handling. Use one block per call: don't add both the hard and soft examples to the same request.
+
+For example, a site that uses `xkey` for response tags and `xkey-purge` for purge requests might add logging like this. The `acl purge` check and the response are examples only; keep the site's own access controls and purge behaviour.
+
+```vcl
+sub vcl_backend_response {
+    # Log the tagged backend response before later VCL removes xkey.
+    if (beresp.http.xkey) {
+        std.log("xkey-workload:insert " + bereq.xid + " " + beresp.ttl + " " + beresp.grace + " " + beresp.keep + " " + beresp.http.Content-Length + " " + beresp.http.xkey);
+    }
+
+    # Existing XKey and cacheability logic stays here.
+}
+
+sub vcl_recv {
+    if (req.method == "PURGE") {
+        if (!(client.ip ~ purge)) {
+            return (synth(403, "Not allowed"));
+        }
+
+        if (!req.http.xkey-purge) {
+            return (synth(400, "Missing xkey-purge header"));
+        }
+
+        if (req.http.X-Soft-Purge == "1") {
+            set req.http.XKey-Workload-Purged = xkey.softpurge(req.http.xkey-purge);
+            std.log("xkey-workload:purge " + req.xid + " soft " + req.http.XKey-Workload-Purged + " " + req.http.xkey-purge);
+        } else {
+            set req.http.XKey-Workload-Purged = xkey.purge(req.http.xkey-purge);
+            std.log("xkey-workload:purge " + req.xid + " hard " + req.http.XKey-Workload-Purged + " " + req.http.xkey-purge);
+        }
+        unset req.http.XKey-Workload-Purged;
+
+        return (synth(200, "Purge accepted"));
+    }
+}
+```
+
+This example treats `X-Soft-Purge: 1` as a site-specific switch. If the site already chooses hard or soft purges another way, retain that choice and add the matching `std.log()` line after the existing XKey call.
+
+Load the changed VCL as you normally would. It writes `std.log()` records and briefly uses a request header to keep the purge count for logging, then unsets it. It doesn't change cache tags, purge authorization, or return behaviour.
+
+## Collect
+
+When no key is supplied, the collector creates and reuses a protected local key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. That is enough to compare repeated runs from one account on one cache host.
+
+Use one explicit HMAC key for every collection when you need to compare traces across cache hosts as well. Create the key once, copy it to each participating host through the operator's normal secret-management process, and keep it on those hosts:
+
+```sh
+umask 077
+openssl rand -hex 32 > /root/xkey-workload-hmac.key
+```
+
+Please, never include your key in the archive you send me!
+
+The collector runs in the foreground until its `--duration` expires, so start each long run in a persistent session. The commands below use `tmux`; detach with `Ctrl-b d` and reconnect with `tmux attach -t SESSION`. `screen` works too. On a managed Linux host, a transient `systemd-run` service is usually a better fit than a terminal session.
+
+### Normal 24-hour period
+
+```sh
+tmux new-session -s xkey-normal-24h 'cd /opt/xkey-workload-collector && exec ./collect-xkey-workload.sh'
+```
+
+### Full week
+
+```sh
+tmux new-session -s xkey-full-week 'cd /opt/xkey-workload-collector && exec ./collect-xkey-workload.sh --duration 604800'
+```
+
+### Known peak, import, or deployment window
+
+Start this immediately before the event. The example collects four hours; change `14400` to cover the expected window.
+
+```sh
+tmux new-session -s xkey-event-window 'cd /opt/xkey-workload-collector && exec ./collect-xkey-workload.sh --duration 14400'
+```
+
+If both tool families are installed, choose one with `--suite vinyl` or `--suite varnish`. Use `--instance NAME` only when the cache daemon was started with a non-default `-n NAME` instance.
+
+## Command options
+
+| Option | What it does | Use it when |
+| --- | --- | --- |
+| `--output DIR` | Writes the result directory to `DIR` instead of creating `./xkey-workload-UTC`. | You need a known destination, such as a mounted collection volume. |
+| `--duration SECONDS` | Sets how long the collector runs; the default is 86,400 seconds (24 hours). `0` runs until interrupted. | You want a week (`604800`), a defined event window, or a manually stopped run. |
+| `--interval SECONDS` | Sets the VSC snapshot interval; the default is 60 seconds. | You need finer-grained counter changes or want fewer snapshots for a very long run. |
+| `--instance NAME` | Passes `-n NAME` to the cache tools. | The cache daemon was started with a non-default `-n NAME` instance or the host runs several instances. |
+| `--suite` | Selects the command family: `auto`, `vinyl`, or `varnish`. `auto` prefers Vinyl when both are installed. | Both tool families are installed and you need to select the target explicitly. |
+| `--node-id ID` | Adds an opaque node label to each event; the default is `local`. | You will combine results from several cache nodes. |
+| `--tag-header HEADER` | Names the backend response header that contains object tags; the default is `xkey`. | The site uses a different tag header, such as `X-Cache-Tags`. |
+| `--purge-header HEADER` | Names the request header that contains purge tags; the default is `xkey-purge`. | The site's purge endpoint uses another header name. |
+| `--separator` | Chooses how the collector splits tag headers: `xkey` accepts commas and whitespace; `comma` accepts commas only. | The VCL/application parser treats whitespace as part of a tag rather than as a separator. |
+| `--hmac-key-file FILE` | Uses `FILE` instead of the persistent local HMAC key. | You need the same pseudonymous IDs across several cache hosts. |
+| `--no-events` | Collects VSC snapshots without reading VCL workload logs or `ExpKill` events. | You want only counter time series or need to minimise log-reader overhead. |
+| `--print-vcl` | Prints the VCL logging blocks and exits without collecting data. | You are preparing the optional insert and purge event instrumentation. |
+| `--help` | Prints the command help and exits. | You want a quick reminder of the available options. |
+
+## Output and sharing
+
+The most useful workload collections cover a normal 24-hour period, a full week, and a known peak, import, or deployment window.
+
+The output directory contains:
+
+- `samples/*.json`: VSC snapshots, including `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters;
+- `events.jsonl`: HMAC-only insert, purge, and identifiable removal events;
+- `summary.json`: the derived distributions and caveats;
+- `manifest.json` and `README.txt`: collection metadata;
+- `collector.stderr`: tool diagnostics.
+
+Check the directory before sharing, especially the VSC counter names, for any identifying data.
