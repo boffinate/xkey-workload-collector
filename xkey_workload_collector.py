@@ -142,7 +142,7 @@ def tool_command(tool: str, instance: str, arguments: list[str]) -> list[str]:
     return command
 
 
-def read_stdout(stream: Any, kind: str, key: bytes, node_id: str, separator: str, output: queue.Queue[Any], counters: dict[str, int], lock: threading.Lock, maximum_line: int) -> None:
+def read_stdout(stream: Any, kind: str, key: bytes, node_id: str, separator: str, vmod: str, output: queue.Queue[Any], counters: dict[str, int], lock: threading.Lock, maximum_line: int) -> None:
     while True:
         raw = stream.readline(maximum_line + 1)
         if not raw:
@@ -156,7 +156,7 @@ def read_stdout(stream: Any, kind: str, key: bytes, node_id: str, separator: str
                 counters[f"{kind}_oversized"] += 1
             continue
         text = raw.decode("utf-8", "replace")
-        record = trace.parse_event_source(text, key, node_id, separator) if kind == "workload" else trace.parse_removal_source(text, key, node_id)
+        record = trace.parse_event_source(text, key, node_id, separator, vmod) if kind == "workload" else trace.parse_removal_source(text, key, node_id)
         if record is None:
             with lock:
                 counters[f"{kind}_rejected"] += 1
@@ -207,11 +207,11 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=3)
 
 
-def make_summary(output: Path, node_id: str, budget: OutputBudget, capture_quality: dict[str, Any]) -> None:
+def make_summary(output: Path, node_id: str, vmod: str, budget: OutputBudget, capture_quality: dict[str, Any]) -> None:
     with tempfile.NamedTemporaryFile(prefix="xkey-summary-", suffix=".json", dir=output.parent, delete=False) as temporary:
         temporary_path = Path(temporary.name)
     try:
-        namespace = argparse.Namespace(trace=str(output / "trace"), output=str(temporary_path), node_id=node_id)
+        namespace = argparse.Namespace(trace=str(output / "trace"), samples=str(output / "samples"), output=str(temporary_path), node_id=node_id, vmod=vmod)
         result = trace.summary(namespace)
         if result != 0:
             raise RuntimeError("summary generation failed")
@@ -243,6 +243,7 @@ def collect(args: argparse.Namespace) -> int:
         manifest = {
             "schema_version": 2,
             "state": "running",
+            "vmod": args.vmod,
             "suite": args.suite,
             "node_id": args.node_id,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -284,7 +285,8 @@ def collect(args: argparse.Namespace) -> int:
         counters["vsc_samples"] += 1
 
         if args.events:
-            format_string = '{"timestamp":"%{usec}t","side":"%{' + args.extended_name + ':side}x","vxid":"%{' + args.extended_name + ':vxid}x","event":"%{VCL_Log:xkey-workload}x"}'
+            log_label = "xkey-workload" if args.vmod == "xkey" else "cachetag-workload"
+            format_string = '{"timestamp":"%{usec}t","side":"%{' + args.extended_name + ':side}x","vxid":"%{' + args.extended_name + ':vxid}x","event":"%{VCL_Log:' + log_label + '}x"}'
             producer_specs = (
                 ("workload", tool_command(args.ncsa_command, args.instance, ["-c", "-b", "-j", "-F", format_string])),
                 ("removals", tool_command(args.log_command, args.instance, ["-g", "raw", "-i", "ExpKill"])),
@@ -293,7 +295,7 @@ def collect(args: argparse.Namespace) -> int:
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 processes[kind] = process
                 assert process.stdout is not None and process.stderr is not None
-                stdout_thread = threading.Thread(target=read_stdout, args=(process.stdout, kind, key, args.node_id, args.separator, records, counters, counters_lock, args.max_input_line_bytes), daemon=True)
+                stdout_thread = threading.Thread(target=read_stdout, args=(process.stdout, kind, key, args.node_id, args.separator, args.vmod, records, counters, counters_lock, args.max_input_line_bytes), daemon=True)
                 stderr_thread = threading.Thread(target=read_stderr, args=(process.stderr, diagnostics[kind]), daemon=True)
                 stdout_thread.start()
                 stderr_thread.start()
@@ -458,7 +460,7 @@ def collect(args: argparse.Namespace) -> int:
             "window": {"planned_duration_seconds": args.duration, "elapsed_seconds": elapsed, "truncated": collection_state != "complete"},
         }
         write_atomic(output / "capture-status.json", (json.dumps(status, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
-        make_summary(output, args.node_id, budget, capture_quality)
+        make_summary(output, args.node_id, args.vmod, budget, capture_quality)
         if collection_state != "complete":
             warning = "INCOMPLETE COLLECTION\n\nsummary.json is marked incomplete. Inspect capture-status.json before using its metrics.\n"
             write_atomic(output / "COLLECTION_INCOMPLETE.txt", warning.encode(), budget, final=True)
@@ -509,9 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--instance", default="")
     parser.add_argument("--suite", choices=("vinyl", "varnish"), required=True)
+    parser.add_argument("--vmod", choices=("xkey", "cachetag"), default="xkey")
     parser.add_argument("--extended-name", required=True)
     parser.add_argument("--node-id", default="local")
-    parser.add_argument("--separator", choices=("xkey", "comma"), default="xkey")
+    parser.add_argument("--separator", choices=("xkey", "comma", "whitespace"), default="xkey")
     parser.add_argument("--hmac-key-file", required=True)
     parser.add_argument("--stat-command", required=True)
     parser.add_argument("--ncsa-command")

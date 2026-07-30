@@ -26,10 +26,13 @@ Options:
   --instance NAME          Pass -n NAME to cache tools
   --suite auto|vinyl|varnish
                             Command family (default: auto)
+  --vmod xkey|cachetag      Instrumentation semantics (default: xkey)
+  --cachetag-object NAME    Cachetag namespace object in VCL (default: tags)
   --node-id ID             Opaque trace node identifier (default: local)
   --tag-header HEADER      Backend tag header (default: xkey)
   --purge-header HEADER    Purge request header (default: xkey-purge)
-  --separator xkey|comma   xkey means comma or whitespace (default: xkey)
+  --separator MODE          xkey, comma, or whitespace (default: xkey for xkey;
+                            comma for cachetag)
   --hmac-key-file FILE     Use a private HMAC key instead of the default
                             persistent local key; it is never copied
   --no-events              Collect VSC snapshots only
@@ -57,17 +60,19 @@ event_sample_rate=1
 limit_action=stop
 instance=
 suite=auto
+vmod=xkey
+cachetag_object=tags
 node_id=local
 tag_header=xkey
 purge_header=xkey-purge
-separator=xkey
+separator=
 hmac_key_file=
 events=1
 print_vcl=0
 
 while [ $# -gt 0 ]; do
 	case $1 in
-		--output|--duration|--interval|--max-output-bytes|--max-events|--min-free-bytes|--segment-bytes|--event-sample-rate|--limit-action|--instance|--suite|--node-id|--tag-header|--purge-header|--separator|--hmac-key-file)
+		--output|--duration|--interval|--max-output-bytes|--max-events|--min-free-bytes|--segment-bytes|--event-sample-rate|--limit-action|--instance|--suite|--vmod|--cachetag-object|--node-id|--tag-header|--purge-header|--separator|--hmac-key-file)
 			[ $# -ge 2 ] || die "$1 requires a value"
 			;;
 	esac
@@ -83,6 +88,8 @@ while [ $# -gt 0 ]; do
 		--limit-action) limit_action=$2; shift 2 ;;
 		--instance) instance=$2; shift 2 ;;
 		--suite) suite=$2; shift 2 ;;
+		--vmod) vmod=$2; shift 2 ;;
+		--cachetag-object) cachetag_object=$2; shift 2 ;;
 		--node-id) node_id=$2; shift 2 ;;
 		--tag-header) tag_header=$2; shift 2 ;;
 		--purge-header) purge_header=$2; shift 2 ;;
@@ -96,7 +103,13 @@ while [ $# -gt 0 ]; do
 done
 
 case $suite in auto|vinyl|varnish) ;; *) die "--suite must be auto, vinyl, or varnish" ;; esac
-case $separator in xkey|comma) ;; *) die "--separator must be xkey or comma" ;; esac
+case $vmod in xkey|cachetag) ;; *) die "--vmod must be xkey or cachetag" ;; esac
+[ "$vmod" != cachetag ] || [ "$suite" != varnish ] || die "cachetag mode requires Vinyl Cache tools"
+if [ -z "$separator" ]; then
+	case $vmod in xkey) separator=xkey ;; cachetag) separator=comma ;; esac
+fi
+case $separator in xkey|comma|whitespace) ;; *) die "--separator must be xkey, comma, or whitespace" ;; esac
+[ "$vmod" = xkey ] || [ "$separator" != xkey ] || die "cachetag mode needs --separator comma or whitespace"
 case $limit_action in stop|drop) ;; *) die "--limit-action must be stop or drop" ;; esac
 case $duration in *[!0-9]*|'') die "--duration must be a non-negative integer" ;; esac
 case $interval in *[!0-9]*|'') die "--interval must be a positive integer" ;; esac
@@ -109,7 +122,47 @@ done
 [ "$segment_bytes" -gt 0 ] || die "--segment-bytes must be greater than zero"
 [ "$event_sample_rate" -gt 0 ] || die "--event-sample-rate must be greater than zero"
 
+case $tag_header in [A-Za-z0-9]*) ;; *) die "--tag-header contains characters unsafe for generated VCL" ;; esac
+case $tag_header in *[!A-Za-z0-9_-]*) die "--tag-header contains characters unsafe for generated VCL" ;; esac
+case $purge_header in [A-Za-z0-9]*) ;; *) die "--purge-header contains characters unsafe for generated VCL" ;; esac
+case $purge_header in *[!A-Za-z0-9_-]*) die "--purge-header contains characters unsafe for generated VCL" ;; esac
+case $cachetag_object in [A-Za-z_]* ) ;; *) die "--cachetag-object must be a VCL identifier" ;; esac
+case $cachetag_object in *[!A-Za-z0-9_]*) die "--cachetag-object must be a VCL identifier" ;; esac
+
 if [ "$print_vcl" -eq 1 ]; then
+	if [ "$vmod" = cachetag ]; then
+		case $separator in comma) cachetag_sep="," ;; whitespace) cachetag_sep=" " ;; esac
+		cat <<EOF
+# Cachetag mode. These records describe registration attempts; successful
+# committed fills are counted separately from Cachetag VSC counter deltas.
+# Log immediately before the existing add_header() call.
+if (beresp.http.$tag_header) {
+    std.log("cachetag-workload:registration_attempt " + bereq.xid + " " + beresp.ttl + " " + beresp.grace + " " + beresp.keep + " " + beresp.http.Content-Length + " " + beresp.http.$tag_header);
+    $cachetag_object.add_header(beresp.http.$tag_header, sep = "$cachetag_sep");
+}
+
+# For an existing direct add(), use one record per call instead:
+# std.log("cachetag-workload:registration_attempt_direct " + bereq.xid + " " + beresp.ttl + " " + beresp.grace + " " + beresp.keep + " " + beresp.http.Content-Length + " " + beresp.http.$tag_header);
+# $cachetag_object.add(beresp.http.$tag_header);
+
+# At an existing hard purge_header() call, retain authorization and response
+# handling. -1 means every tag was published; it is not an object count.
+set req.http.Cachetag-Workload-Result = $cachetag_object.purge_header(req.http.$purge_header, sep = "$cachetag_sep", mode = hard);
+std.log("cachetag-workload:purge " + req.xid + " header hard " + req.http.Cachetag-Workload-Result + " " + req.http.$purge_header);
+unset req.http.Cachetag-Workload-Result;
+
+# Soft purge_header() equivalent:
+set req.http.Cachetag-Workload-Result = $cachetag_object.purge_header(req.http.$purge_header, sep = "$cachetag_sep", mode = soft);
+std.log("cachetag-workload:purge " + req.xid + " header soft " + req.http.Cachetag-Workload-Result + " " + req.http.$purge_header);
+unset req.http.Cachetag-Workload-Result;
+
+# For an existing single-tag purge(), log operation "direct" instead:
+# set req.http.Cachetag-Workload-Result = $cachetag_object.purge(req.http.$purge_header, mode = hard);
+# std.log("cachetag-workload:purge " + req.xid + " direct hard " + req.http.Cachetag-Workload-Result + " " + req.http.$purge_header);
+# unset req.http.Cachetag-Workload-Result;
+EOF
+		exit 0
+	fi
 	cat <<EOF
 # Add this in vcl_backend_response, before removing $tag_header:
 if (beresp.http.$tag_header) {
@@ -234,6 +287,6 @@ case $key_status in
 esac
 
 if [ "$events" -eq 1 ]; then
-	exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --ncsa-command "$ncsa_cmd" --log-command "$log_cmd" --events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
+	exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --ncsa-command "$ncsa_cmd" --log-command "$log_cmd" --events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
 fi
-exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --no-events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
+exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --no-events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"

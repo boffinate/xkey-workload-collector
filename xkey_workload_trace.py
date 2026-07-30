@@ -35,7 +35,7 @@ def append_record(path: Path, record: dict[str, Any]) -> None:
 
 
 def split_tags(value: str, separator: str) -> list[str]:
-    pattern = r"[,\s]+" if separator == "xkey" else r","
+    pattern = r"[,\s]+" if separator == "xkey" else (r"\s+" if separator == "whitespace" else r",")
     return [item.strip() for item in re.split(pattern, value) if item.strip()]
 
 
@@ -46,7 +46,7 @@ def scalar(value: str) -> float | None:
     return float(found.group(0)) if found else None
 
 
-def parse_event_source(raw: str, key: bytes, node_id: str, separator: str) -> dict[str, Any] | None:
+def parse_event_source(raw: str, key: bytes, node_id: str, separator: str, vmod: str = "xkey") -> dict[str, Any] | None:
     try:
         source = json.loads(raw)
     except json.JSONDecodeError:
@@ -59,20 +59,21 @@ def parse_event_source(raw: str, key: bytes, node_id: str, separator: str) -> di
         "side": source.get("side", "-"),
         "vsl_vxid": str(source.get("vxid", "-")),
     }
-    if event == "insert":
+    if event in {"insert", "registration_attempt", "registration_attempt_direct"}:
+        if event.startswith("registration_attempt") and vmod != "cachetag":
+            return None
         fields = body.split(" ", 5)
         if len(fields) != 6:
             return None
         xid, ttl, grace, keep, object_bytes, tag_header = fields
-        input_tags = split_tags(tag_header, separator)
+        input_tags = [tag_header.strip()] if event == "registration_attempt_direct" and tag_header.strip() else split_tags(tag_header, separator)
         if not input_tags:
             return None
         unique_tags = list(dict.fromkeys(input_tags))
         tag_ids = [opaque(key, "tag", tag) for tag in unique_tags]
-        return {
+        record = {
             **common,
-            "event": "insert",
-            "object_id_hmac": opaque(key, "object", xid),
+            "event": "registration_attempt" if event.startswith("registration_attempt") else event,
             "object_bytes": scalar(object_bytes),
             "ttl_seconds": scalar(ttl),
             "grace_seconds": scalar(grace),
@@ -83,24 +84,54 @@ def parse_event_source(raw: str, key: bytes, node_id: str, separator: str) -> di
             "key_count_unique": len(unique_tags),
             "set_id_hmac": opaque(key, "set", "\0".join(sorted(tag_ids))),
         }
+        if event == "insert":
+            record["object_id_hmac"] = opaque(key, "object", xid)
+        else:
+            record["attempt_id_hmac"] = opaque(key, "attempt", xid)
+            record["registration_outcome"] = "attempt_only"
+            record["registration_operation"] = "direct" if event == "registration_attempt_direct" else "header"
+        return record
     if event == "purge":
-        fields = body.split(" ", 3)
-        if len(fields) != 4:
-            return None
-        xid, mode, matched, tag_header = fields
-        input_tags = split_tags(tag_header, separator)
+        if vmod == "cachetag":
+            fields = body.split(" ", 4)
+            if len(fields) != 5:
+                return None
+            xid, operation, mode, result_text, tag_header = fields
+            if operation not in {"direct", "header"}:
+                return None
+        else:
+            fields = body.split(" ", 3)
+            if len(fields) != 4:
+                return None
+            xid, mode, result_text, tag_header = fields
+            operation = "header"
+        input_tags = [tag_header.strip()] if vmod == "cachetag" and operation == "direct" and tag_header.strip() else split_tags(tag_header, separator)
         unique_tags = list(dict.fromkeys(input_tags))
-        return {
+        record = {
             **common,
             "event": "purge",
             "purge_id_hmac": opaque(key, "purge", xid),
             "mode": mode if mode in {"hard", "soft"} else "unknown",
-            "matched_objects": scalar(matched),
             "key_id_hmac": [opaque(key, "tag", tag) for tag in unique_tags],
             "key_lengths_bytes": [len(tag.encode("utf-8", "surrogatepass")) for tag in unique_tags],
             "key_count_input": len(input_tags),
             "key_count_unique": len(unique_tags),
         }
+        result = scalar(result_text)
+        if vmod != "cachetag":
+            record["matched_objects"] = result
+            return record
+        result_code = int(result) if result is not None and result.is_integer() else None
+        record.update({"purge_operation": operation, "purge_result": result_code, "matched_objects": None})
+        if result_code == -1:
+            record.update({"publication_outcome": "accepted_all", "published_tag_count": len(unique_tags), "published_tag_count_min": len(unique_tags), "published_tag_count_max": len(unique_tags)})
+        elif result_code in {0, -2, -3} or (result_code == -4 and operation == "direct"):
+            record.update({"publication_outcome": "none", "published_tag_count": 0, "published_tag_count_min": 0, "published_tag_count_max": 0})
+        elif result_code == -4 and operation == "header":
+            record.update({"publication_outcome": "partial_possible", "published_tag_count": None, "published_tag_count_min": 0, "published_tag_count_max": max(0, len(unique_tags) - 1)})
+        else:
+            record.update({"publication_outcome": "unknown", "published_tag_count": None, "published_tag_count_min": 0, "published_tag_count_max": len(unique_tags)})
+        return record
     return None
 
 
@@ -128,7 +159,7 @@ def event_trace(args: argparse.Namespace) -> int:
     key = load_key(args.hmac_key_file)
     output = Path(args.output)
     for raw in sys.stdin:
-        record = parse_event_source(raw, key, args.node_id, args.separator)
+        record = parse_event_source(raw, key, args.node_id, args.separator, args.vmod)
         if record is None:
             continue
         append_record(output, record)
@@ -192,6 +223,55 @@ def tag_length_bucket(length: int) -> str:
     return "513+"
 
 
+def cachetag_committed_fill_deltas(samples: str | None) -> dict[str, Any] | None:
+    if not samples:
+        return None
+    paths = sorted(Path(samples).glob("*.json.gz"))
+    suffixes = ("volatile_attached", "purgemap_fellow_attr_objects_written")
+    snapshots: list[dict[str, int]] = []
+    for path in paths:
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as stream:
+                source = json.load(stream)
+        except (OSError, json.JSONDecodeError):
+            continue
+        totals = {suffix: 0 for suffix in suffixes}
+        found = False
+        if isinstance(source, dict):
+            for name, entry in source.items():
+                suffix = next((candidate for candidate in suffixes if str(name).endswith("." + candidate)), None)
+                if suffix is None:
+                    continue
+                value = entry.get("value") if isinstance(entry, dict) else entry
+                try:
+                    totals[suffix] += int(value)
+                    found = True
+                except (TypeError, ValueError):
+                    continue
+        if found:
+            snapshots.append(totals)
+    if len(snapshots) < 2:
+        return None
+    deltas = {suffix: 0 for suffix in suffixes}
+    resets = 0
+    previous = snapshots[0]
+    for current in snapshots[1:]:
+        for suffix in suffixes:
+            if current[suffix] >= previous[suffix]:
+                deltas[suffix] += current[suffix] - previous[suffix]
+            else:
+                deltas[suffix] += current[suffix]
+                resets += 1
+        previous = current
+    return {
+        "sample_count": len(snapshots),
+        "counter_resets_or_label_churn": resets,
+        "volatile_committed_fills": deltas["volatile_attached"],
+        "fellow_committed_fills": deltas["purgemap_fellow_attr_objects_written"],
+        "committed_fills": sum(deltas.values()),
+    }
+
+
 def summary(args: argparse.Namespace) -> int:
     objects: dict[str, dict[str, Any]] = {}
     inserted_at: dict[str, float] = {}
@@ -207,6 +287,9 @@ def summary(args: argparse.Namespace) -> int:
     unique_counts: list[float] = []
     purge_counts: list[float] = []
     matched: list[float] = []
+    published_tag_counts: list[float] = []
+    purge_results: Counter[str] = Counter()
+    purge_publication_outcomes: Counter[str] = Counter()
     lifetimes: list[float] = []
     duplicate_tokens = 0
     stream_tag_references: Counter[str] = Counter()
@@ -241,12 +324,13 @@ def summary(args: argparse.Namespace) -> int:
             continue
         event = str(record.get("event", "unknown"))
         events[event] += 1
-        if event == "insert":
-            object_id = record["object_id_hmac"]
-            objects[object_id] = record
+        if event in {"insert", "registration_attempt"}:
             stamp = seconds(record.get("at"))
-            if stamp is not None:
-                inserted_at[object_id] = stamp
+            if event == "insert":
+                object_id = record["object_id_hmac"]
+                objects[object_id] = record
+                if stamp is not None:
+                    inserted_at[object_id] = stamp
             lengths.extend(record.get("key_lengths_bytes", []))
             input_counts.append(record.get("key_count_input", 0))
             unique_counts.append(record.get("key_count_unique", 0))
@@ -291,6 +375,12 @@ def summary(args: argparse.Namespace) -> int:
             purge_counts.append(record.get("key_count_unique", 0))
             if record.get("matched_objects") is not None:
                 matched.append(record["matched_objects"])
+            if record.get("purge_result") is not None:
+                purge_results[str(record["purge_result"])] += 1
+            if record.get("publication_outcome") is not None:
+                purge_publication_outcomes[str(record["publication_outcome"])] += 1
+            if record.get("published_tag_count") is not None:
+                published_tag_counts.append(record["published_tag_count"])
             purge_stamp = seconds(record.get("at"))
             for key_id in record.get("key_id_hmac", []):
                 purge_tag_references[key_id] += 1
@@ -340,16 +430,40 @@ def summary(args: argparse.Namespace) -> int:
     recurring_purge_tags = sum(1 for references in purge_tag_references.values() if references > 1)
     rotating_purge_tags = sum(1 for references in purge_tag_references.values() if references == 1)
     insert_count = events["insert"]
+    registration_attempt_count = events["registration_attempt"]
+    shape_record_count = insert_count + registration_attempt_count
     purge_count = events["purge"]
     removal_count = events["remove"]
     residual_tag_counts = [record.get("key_count_unique", 0) for record in objects.values()]
-    fill_scope = "captured insert records"
+    vmod = getattr(args, "vmod", "xkey")
+    fill_scope = "captured insert records" if vmod == "xkey" else "captured Cachetag registration attempts"
+    shape_limitations = () if vmod == "xkey" else ("An attempt can later fail, become uncacheable, or lose a commit race.",)
     purge_scope = "captured purge records"
     removal_scope = "captured identifiable removal records"
     residual_scope = "captured inserts not followed by an identifiable captured removal"
-    stream_scope = "captured insert and purge stream"
+    stream_scope = "captured insert and purge stream" if vmod == "xkey" else "captured Cachetag registration-attempt and purge stream"
+    regeneration_name = "purge_to_next_insert_seconds" if vmod == "xkey" else "purge_to_next_registration_attempt_seconds"
+    regeneration_limitation = "Only purge→next-insert edges wholly observed inside the capture window are included." if vmod == "xkey" else "This pairs a purge with the next registration attempt, not with an observable committed fill."
+    committed_fills = cachetag_committed_fill_deltas(getattr(args, "samples", None)) if vmod == "cachetag" else None
+    cachetag_commits_section: dict[str, Any] | None = None
+    if vmod == "cachetag":
+        if committed_fills is None:
+            cachetag_commits_section = {"availability": "unavailable", "reason": "At least two VSC samples containing Cachetag volatile_attached or purgemap_fellow_attr_objects_written counters are required."}
+        else:
+            commit_scope = "aggregate Cachetag committed-fill counter increments between captured VSC samples"
+            cachetag_commits_section = {
+                "availability": "aggregate_only",
+                "description": "Successful volatile attachments plus Fellow objects written with a Cachetag attribute. These counters cannot be correlated to individual registration attempts.",
+                "metrics": {
+                    "committed_fills": derived_metric(committed_fills["committed_fills"], commit_scope, committed_fills["sample_count"], "Counter resets or namespace-label churn are folded into non-negative deltas and reported separately."),
+                    "volatile_committed_fills": derived_metric(committed_fills["volatile_committed_fills"], commit_scope, committed_fills["sample_count"]),
+                    "fellow_committed_fills": derived_metric(committed_fills["fellow_committed_fills"], commit_scope, committed_fills["sample_count"]),
+                    "counter_resets_or_label_churn": derived_metric(committed_fills["counter_resets_or_label_churn"], commit_scope, committed_fills["sample_count"]),
+                },
+            }
     result = {
         "schema_version": 2,
+        "vmod": vmod,
         "node_id": args.node_id,
         "scope": {
             "description": "Captured event-stream cohorts are reported separately. No cohort is a complete live-cache inventory.",
@@ -361,14 +475,14 @@ def summary(args: argparse.Namespace) -> int:
             ],
         },
         "event_counts": derived_metric(dict(events), "all parsed trace records", sum(events.values()), "Counts exclude events not emitted, sampled out, dropped, or outside the collection window."),
-        "captured_fill_stream": {
-            "description": "All captured insert observations, including objects later removed.",
+        "captured_fill_stream" if vmod == "xkey" else "cachetag_registration_attempts": {
+            "description": "All captured insert observations, including objects later removed." if vmod == "xkey" else "Calls logged before Cachetag add_header(); they describe intended registration sets but do not prove object commit.",
             "metrics": {
-                "fills": derived_metric(insert_count, fill_scope, insert_count),
+                "fills" if vmod == "xkey" else "attempts": derived_metric(shape_record_count, fill_scope, shape_record_count, *shape_limitations),
                 "tag_lengths_bytes": derived_metric(distribution(lengths), fill_scope, len(lengths), "Tag lengths are included only when present in the event record."),
                 "tags_per_fill_before_dedupe": derived_metric(distribution(input_counts), fill_scope, len(input_counts)),
                 "tags_per_fill_after_dedupe": derived_metric(distribution(unique_counts), fill_scope, len(unique_counts)),
-                "duplicate_tag_tokens": derived_metric(duplicate_tokens, fill_scope, insert_count),
+                "duplicate_tag_tokens": derived_metric(duplicate_tokens, fill_scope, shape_record_count),
                 "object_bytes": derived_metric(distribution(object_bytes), fill_scope, len(object_bytes), "Object size is included only when the logged value is numeric."),
                 "ttl_seconds": derived_metric(distribution(ttl), fill_scope, len(ttl), "TTL is included only when the logged value is numeric."),
                 "grace_seconds": derived_metric(distribution(grace), fill_scope, len(grace), "Grace is included only when the logged value is numeric."),
@@ -405,7 +519,7 @@ def summary(args: argparse.Namespace) -> int:
             "reason": "The external log stream cannot enumerate objects and object↔tag edges that existed before collection, and not every removal is identifiable.",
         },
         "interning_measurements": {
-            "scope": "Captured insert and purge stream; these are observed reference economics, not simultaneous live-cache memory.",
+            "scope": "Captured insert and purge stream; these are observed reference economics, not simultaneous live-cache memory." if vmod == "xkey" else "Captured Cachetag registration attempts and purge stream; attempts are not committed objects and these are not simultaneous live-cache memory.",
             "tag_length_by_observed_reuse": derived_metric(sorted(length_reuse.values(), key=lambda entry: int(entry["tag_length_bucket_bytes"].split("-")[0].rstrip("+"))), fill_scope, distinct_stream_tags),
             "set_size_by_exact_set_reuse": derived_metric(sorted(set_size_reuse.values(), key=lambda entry: entry["tags_per_set"]), fill_scope, distinct_stream_sets),
             "tag_string_bytes": {
@@ -415,10 +529,10 @@ def summary(args: argparse.Namespace) -> int:
                 "reference_to_distinct_ratio": derived_metric(referenced_tag_bytes / distinct_tag_bytes if distinct_tag_bytes else None, fill_scope, object_tag_pairs, "This captured-stream ratio is not a simultaneous live-memory ratio."),
             },
             "object_tag_edges": {
-                "object_tag_pairs_across_inserts": derived_metric(object_tag_pairs, fill_scope, insert_count),
+                "object_tag_pairs_across_inserts" if vmod == "xkey" else "attempted_object_tag_pairs": derived_metric(object_tag_pairs, fill_scope, shape_record_count, *shape_limitations),
                 "distinct_set_tag_pairs": derived_metric(distinct_set_tag_pairs, fill_scope, distinct_stream_sets),
-                "difference_if_exact_sets_shared": derived_metric(object_tag_pairs - distinct_set_tag_pairs, fill_scope, insert_count, "This captured-stream comparison is not a simultaneous live-memory saving."),
-                "reference_to_distinct_set_edge_ratio": derived_metric(object_tag_pairs / distinct_set_tag_pairs if distinct_set_tag_pairs else None, fill_scope, insert_count, "This captured-stream ratio is not a simultaneous live-memory ratio."),
+                "difference_if_exact_sets_shared": derived_metric(object_tag_pairs - distinct_set_tag_pairs, fill_scope, shape_record_count, "This captured-stream comparison is not a simultaneous live-memory saving."),
+                "reference_to_distinct_set_edge_ratio": derived_metric(object_tag_pairs / distinct_set_tag_pairs if distinct_set_tag_pairs else None, fill_scope, shape_record_count, "This captured-stream ratio is not a simultaneous live-memory ratio."),
             },
             "churn": {
                 "tags": {
@@ -443,12 +557,12 @@ def summary(args: argparse.Namespace) -> int:
                 "recurring_tag_references": derived_metric(sum(references for references in purge_tag_references.values() if references > 1), purge_scope, sum(purge_tag_references.values())),
                 "single_use_tag_references": derived_metric(rotating_purge_tags, purge_scope, sum(purge_tag_references.values())),
             },
-            "purge_to_next_insert_seconds": {
+            regeneration_name: {
                 "eligible_purge_tag_occurrences": derived_metric(purge_tag_occurrences_with_time, stream_scope, sum(purge_tag_references.values()), "Requires a usable timestamp on the purge record."),
                 "observed_next_inserts": derived_metric(len(purge_to_next_insert), stream_scope, purge_tag_occurrences_with_time, "Only the first later captured insert for a tag is paired."),
                 "superseded_by_later_purge": derived_metric(purges_superseded_before_regeneration, stream_scope, purge_tag_occurrences_with_time),
                 "pending_without_later_insert_at_end": derived_metric(len(pending_purge), stream_scope, purge_tag_occurrences_with_time),
-                "distribution": derived_metric(distribution(purge_to_next_insert), stream_scope, len(purge_to_next_insert), "Only purge→next-insert edges wholly observed inside the capture window are included."),
+                "distribution": derived_metric(distribution(purge_to_next_insert), stream_scope, len(purge_to_next_insert), regeneration_limitation),
             },
         },
         "purges": {
@@ -457,9 +571,14 @@ def summary(args: argparse.Namespace) -> int:
                 "by_mode": derived_metric(dict(purge_modes), purge_scope, purge_count),
                 "tags_per_request": derived_metric(distribution(purge_counts), purge_scope, len(purge_counts)),
                 "reported_matched_objects": derived_metric(distribution(matched), purge_scope, len(matched), "Only module modes that report a numeric match count contribute values."),
+                "cachetag_result_codes": derived_metric(dict(purge_results), purge_scope, sum(purge_results.values()), "Cachetag -1 means all requested tags were published; it is never a matched-object count."),
+                "cachetag_publication_outcomes": derived_metric(dict(purge_publication_outcomes), purge_scope, sum(purge_publication_outcomes.values()), "A purge_header() result of -4 can mean an unknown prefix was published before durable publication failed."),
+                "cachetag_published_tags_when_known": derived_metric(distribution(published_tag_counts), purge_scope, len(published_tag_counts), "Partial purge_header() failures have unknown publication count and are excluded."),
             },
         },
     }
+    if cachetag_commits_section is not None:
+        result["cachetag_observable_committed_fills"] = cachetag_commits_section
     Path(args.output).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 
@@ -473,12 +592,15 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--output", required=True)
         command.add_argument("--node-id", required=True)
         if name == "events":
-            command.add_argument("--separator", choices=("xkey", "comma"), default="xkey")
+            command.add_argument("--separator", choices=("xkey", "comma", "whitespace"), default="xkey")
+            command.add_argument("--vmod", choices=("xkey", "cachetag"), default="xkey")
         command.set_defaults(function=function)
     command = commands.add_parser("summary")
     command.add_argument("--trace", required=True)
     command.add_argument("--output", required=True)
     command.add_argument("--node-id", required=True)
+    command.add_argument("--vmod", choices=("xkey", "cachetag"), default="xkey")
+    command.add_argument("--samples")
     command.set_defaults(function=summary)
     return parser
 

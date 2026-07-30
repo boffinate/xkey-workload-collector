@@ -69,6 +69,22 @@ This example treats `X-Soft-Purge: 1` as a site-specific switch. If the site alr
 
 Load the changed VCL as you normally would. It writes `std.log()` records and briefly uses a request header to keep the purge count for logging, then unsets it. It doesn't change cache tags, purge authorization, or return behaviour.
 
+### Cachetag mode
+
+For Cachetag, name the VCL namespace object and ask for Cachetag-specific instrumentation:
+
+```sh
+./collect-xkey-workload.sh --vmod cachetag --cachetag-object tags --print-vcl --tag-header xkey --purge-header xkey-purge
+```
+
+The generated blocks cover `add_header()` and `purge_header()`, with commented direct `add()` and `purge()` variants. `--separator comma` is the Cachetag default; use `--separator whitespace` when the Cachetag calls use `sep = " "`. Header names and the namespace object are validated before being interpolated into VCL.
+
+Cachetag currently requires Vinyl Cache, so use `--suite vinyl` or leave `--suite auto` to select the Vinyl tools. The collector rejects `--vmod cachetag --suite varnish`.
+
+Registration logging occurs immediately before `add*()` and therefore describes an attempt, not a committed cache object. `summary.json` keeps those attempts separate from successful aggregate committed-fill deltas derived from Cachetag's `volatile_attached` and `purgemap_fellow_attr_objects_written` VSC counters. The counters cannot correlate a particular attempt with a commit.
+
+Cachetag purge results are publication outcomes: `-1` means all requested tags were published, `-2`/`-3` mean none were published, and direct `purge()` `-4` means none were published. `purge_header()` publishes sequentially, so `-4` means an unknown prefix may already be published. The collector records that case as `partial_possible`; it never treats `-1` as a matched-object count.
+
 ## Collect
 
 When no key is supplied, the collector creates and reuses a protected local key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. That is enough to compare repeated runs from one account on one cache host.
@@ -121,10 +137,12 @@ If both tool families are installed, choose one with `--suite vinyl` or `--suite
 | `--limit-action stop\|drop` | `stop` ends the run with exit status 3 when a record or output cap is reached. `drop` keeps VSC sampling while reporting dropped events; low free space always stops writes. | You prefer continued counter sampling after the trace reaches its cap. |
 | `--instance NAME` | Passes `-n NAME` to the cache tools. | The cache daemon was started with a non-default `-n NAME` instance or the host runs several instances. |
 | `--suite` | Selects the command family: `auto`, `vinyl`, or `varnish`. `auto` prefers Vinyl when both are installed. | Both tool families are installed and you need to select the target explicitly. |
+| `--vmod` | Selects `xkey` or `cachetag` event and purge-result semantics. The default is `xkey`. | You are collecting from Cachetag rather than XKey. |
+| `--cachetag-object NAME` | Names the Cachetag namespace object used in generated VCL; the default is `tags`. | The site used another name in `new NAME = cachetag.namespace(...)`. |
 | `--node-id ID` | Adds an opaque node label to each event; the default is `local`. | You will combine results from several cache nodes. |
 | `--tag-header HEADER` | Names the backend response header that contains object tags; the default is `xkey`. | The site uses a different tag header, such as `X-Cache-Tags`. |
 | `--purge-header HEADER` | Names the request header that contains purge tags; the default is `xkey-purge`. | The site's purge endpoint uses another header name. |
-| `--separator` | Chooses how the collector splits tag headers: `xkey` accepts commas and whitespace; `comma` accepts commas only. | The VCL/application parser treats whitespace as part of a tag rather than as a separator. |
+| `--separator` | Chooses `xkey` (comma or whitespace), `comma`, or `whitespace`. The mode-specific defaults are `xkey` for XKey and `comma` for Cachetag. | The site uses a non-default Cachetag `sep` or treats whitespace as part of an XKey tag. |
 | `--hmac-key-file FILE` | Uses `FILE` instead of the persistent local HMAC key. | You need the same pseudonymous IDs across several cache hosts. |
 | `--no-events` | Collects VSC snapshots without reading VCL workload logs or `ExpKill` events. | You want only counter time series or need to minimise log-reader overhead. |
 | `--print-vcl` | Prints the VCL logging blocks and exits without collecting data. | You are preparing the optional insert and purge event instrumentation. |

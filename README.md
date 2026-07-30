@@ -1,4 +1,4 @@
-# `xkey` workload collector
+# XKey and Cachetag workload collector
 
 I'm building [an efficient replacement for Vinyl Cache/Varnish Cache's `xkey` VMOD](https://github.com/boffinate/libvmod-cachetag).
 
@@ -11,7 +11,7 @@ At the moment it's using up to 80% less memory than `xkey`. I've got ideas to ma
 
 This collector is built to capture that information, and also captures expiry, eviction, input problems, and the mix of hard and soft purges. That lets me test optimizations against real workload shapes instead of guessing from synthetic benchmarks.
 
-This collector is standalone and works with both command families: Vinyl Cache's `vinylstat`, `vinylncsa`, and `vinyllog`, and Varnish Cache's `varnishstat`, `varnishncsa`, and `varnishlog`.
+This collector is standalone and works with both command families: Vinyl Cache's `vinylstat`, `vinylncsa`, and `vinyllog`, and Varnish Cache's `varnishstat`, `varnishncsa`, and `varnishlog`. It also has explicit `--vmod xkey` and `--vmod cachetag` semantics.
 
 The most useful workload collections you can provide are: a normal 24-hour period, a full week, and a known peak, import, or deployment window.
 
@@ -44,6 +44,8 @@ If you add the small VCL snippet shown by `--print-vcl`, the collector also reco
 - observable removal reasons and observed lifetimes.
 
 For interning decisions, the summary also crosses tag length with observed reuse and set size with exact-set reuse. It compares tag-string bytes across captured references with bytes across distinct observed tags, compares all object↔tag pairs with distinct set↔tag pairs, separates new from returning tags and sets, measures singleton churn, distinguishes recurring from single-use purge tags, and reports purge-to-next-fill timing where both edges are observed.
+
+Cachetag mode does not pretend its API is XKey-shaped. It records `add()`/`add_header()` calls as registration attempts, then reports successful committed fills separately from aggregate `volatile_attached` and `purgemap_fellow_attr_objects_written` counter deltas. Cachetag purge result `-1` means the requested tag history was published, never a matched-object count. A `purge_header()` result of `-4` is recorded as “partial possible” with an unknown published-tag count because an earlier prefix may already have succeeded.
 
 The event trace follows tagged backend responses seen while the collector is running. The summary deliberately separates all captured fills, observed removals, and captured inserts without a later identifiable removal. It labels true live inventory as unavailable: `xkey` can't list object-to-tag links that existed before collection started, and not every removal exposes an object ID. Every derived metric carries its included-record coverage, confidence classification, error bounds, and limitations instead of implying population-wide certainty.
 

@@ -34,7 +34,7 @@ class CollectorTests(unittest.TestCase):
         key.write_text("test-secret", encoding="utf-8")
         return argparse.Namespace(
             output=str(root / "collection"), duration=duration, interval=1, instance="",
-            suite="vinyl", extended_name="Vinyl", node_id="local", separator="xkey",
+            suite="vinyl", vmod="xkey", extended_name="Vinyl", node_id="local", separator="xkey",
             hmac_key_file=str(key), stat_command=str(stat_tool), ncsa_command=str(ncsa_tool),
             log_command=str(log_tool), events=True, max_output_bytes=1048576, max_events=max_events,
             min_free_bytes=0, segment_bytes=200, event_sample_rate=1, limit_action="stop",
