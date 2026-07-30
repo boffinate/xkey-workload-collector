@@ -54,6 +54,7 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("observed_live_cohort", summary)
         self.assertEqual(summary["true_live_inventory"]["availability"], "unavailable")
         self.assertEqual(summary["captured_fill_stream"]["metrics"]["fills"]["value"], 4)
+        self.assertEqual(summary["coarse_relative_time_buckets"]["value"][0]["relative_hour"], 0)
         self.assertEqual(summary["unremoved_captured_inserts_at_end"]["metrics"]["objects"]["value"], 4)
         every_metric = [
             summary["event_counts"],

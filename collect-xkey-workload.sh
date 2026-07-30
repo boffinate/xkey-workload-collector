@@ -9,12 +9,12 @@ usage() {
 Usage: ./collect-xkey-workload.sh [options]
        ./collect-xkey-workload.sh --print-vcl [options]
 
-Collect VSC snapshots plus an optional HMAC-anonymised XKey event trace.
-Raw URLs, raw tag values, request headers, and the HMAC secret are never
-written to the result directory.
+Collect an aggregate XKey or Cachetag workload report. Raw URLs, raw tag
+values, request headers, and the in-memory HMAC secret are never written to
+the routine result directory.
 
 Options:
-  --output DIR             Result directory (default: ./xkey-workload-UTC)
+  --output DIR             Result directory (default: ./xkey-workload-DATE-PID)
   --duration SECONDS       0 means run until interrupted (default: 86400)
   --interval SECONDS       VSC sampling interval (default: 60)
   --max-output-bytes BYTES Stop before managed output exceeds this (default: 2147483648)
@@ -28,13 +28,15 @@ Options:
                             Command family (default: auto)
   --vmod xkey|cachetag      Instrumentation semantics (default: xkey)
   --cachetag-object NAME    Cachetag namespace object in VCL (default: tags)
-  --node-id ID             Opaque trace node identifier (default: local)
+  --node-id ID             Opaque diagnostic-trace node identifier (default: local)
   --tag-header HEADER      Backend tag header (default: xkey)
   --purge-header HEADER    Purge request header (default: xkey-purge)
   --separator MODE          xkey, comma, or whitespace (default: xkey for xkey;
                             comma for cachetag)
-  --hmac-key-file FILE     Use a private HMAC key instead of the default
-                            persistent local key; it is never copied
+  --hmac-key-file FILE     Use a private cross-run diagnostic correlation key;
+                            default is an ephemeral in-memory per-run key
+  --retain-event-trace     Keep HMAC event segments (privacy-sensitive diagnostic)
+  --retain-diagnostics     Keep bounded tool stderr files
   --no-events              Collect VSC snapshots only
   --print-vcl              Print instrumentation to add beside XKey calls
   -h, --help               Show help
@@ -68,6 +70,8 @@ purge_header=xkey-purge
 separator=
 hmac_key_file=
 events=1
+retain_event_trace=0
+retain_diagnostics=0
 print_vcl=0
 
 while [ $# -gt 0 ]; do
@@ -95,6 +99,8 @@ while [ $# -gt 0 ]; do
 		--purge-header) purge_header=$2; shift 2 ;;
 		--separator) separator=$2; shift 2 ;;
 		--hmac-key-file) hmac_key_file=$2; shift 2 ;;
+		--retain-event-trace) retain_event_trace=1; shift ;;
+		--retain-diagnostics) retain_diagnostics=1; shift ;;
 		--no-events) events=0; shift ;;
 		--print-vcl) print_vcl=1; shift ;;
 		-h|--help) usage; exit 0 ;;
@@ -241,52 +247,22 @@ case $suite in
 esac
 
 if [ -z "$output" ]; then
-	output=./xkey-workload-$(date -u +%Y%m%dT%H%M%SZ)
+	output=./xkey-workload-$(date -u +%Y%m%d)-$$
 fi
-
-write_hmac_key() {
-	if command -v openssl >/dev/null 2>&1; then
-		openssl rand -hex 32 > "$1"
-	else
-		od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$1"
-	fi
-}
 
 if [ -n "$hmac_key_file" ]; then
 	[ -r "$hmac_key_file" ] || die "cannot read HMAC key file: $hmac_key_file"
-	key_status=supplied
+	echo "collect-xkey-workload: using supplied diagnostic correlation key at $hmac_key_file" >&2
 else
-	state_home=${XDG_STATE_HOME:-${HOME:?HOME is required when --hmac-key-file is omitted}/.local/state}
-	key_dir=$state_home/xkey-workload-collector
-	hmac_key_file=$key_dir/hmac.key
-	(umask 077 && mkdir -p "$key_dir") || die "cannot create key directory: $key_dir"
-	chmod 700 "$key_dir" || die "cannot protect key directory: $key_dir"
-	if [ -e "$hmac_key_file" ]; then
-		[ -f "$hmac_key_file" ] && [ -r "$hmac_key_file" ] || die "default HMAC key is not a readable regular file: $hmac_key_file"
-		chmod 600 "$hmac_key_file" || die "cannot protect default HMAC key: $hmac_key_file"
-		key_status=reused
-	else
-		key_temp=$key_dir/.hmac.key.$$
-		(umask 077 && write_hmac_key "$key_temp") || die "cannot create default HMAC key"
-		chmod 600 "$key_temp"
-		if ln "$key_temp" "$hmac_key_file" 2>/dev/null; then
-			key_status=created
-		else
-			[ -f "$hmac_key_file" ] && [ -r "$hmac_key_file" ] || die "cannot create default HMAC key: $hmac_key_file"
-			chmod 600 "$hmac_key_file" || die "cannot protect default HMAC key: $hmac_key_file"
-			key_status=reused
-		fi
-		rm -f "$key_temp"
-	fi
+	echo "collect-xkey-workload: using an ephemeral in-memory correlation key" >&2
 fi
 
-case $key_status in
-	created) echo "collect-xkey-workload: created persistent HMAC key at $hmac_key_file" >&2 ;;
-	reused) echo "collect-xkey-workload: reusing persistent HMAC key at $hmac_key_file" >&2 ;;
-	supplied) echo "collect-xkey-workload: using supplied HMAC key at $hmac_key_file" >&2 ;;
-esac
+retain_event_arg=
+retain_diagnostics_arg=
+[ "$retain_event_trace" -eq 0 ] || retain_event_arg=--retain-event-trace
+[ "$retain_diagnostics" -eq 0 ] || retain_diagnostics_arg=--retain-diagnostics
 
 if [ "$events" -eq 1 ]; then
-	exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --ncsa-command "$ncsa_cmd" --log-command "$log_cmd" --events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
+	exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --ncsa-command "$ncsa_cmd" --log-command "$log_cmd" --events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action" $retain_event_arg $retain_diagnostics_arg
 fi
-exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --no-events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
+exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --vmod "$vmod" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --no-events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action" $retain_event_arg $retain_diagnostics_arg

@@ -6,8 +6,7 @@ Run the collector on a host that can read the target cache instance's shared mem
 
 - Vinyl Cache: `vinylstat`, `vinylncsa`, and `vinyllog`; or Varnish Cache: `varnishstat`, `varnishncsa`, and `varnishlog`;
 - POSIX `sh`;
-- Python 3 with its standard library;
-- `openssl` or `/dev/urandom` when the collector generates its persistent local HMAC key.
+- Python 3 with its standard library.
 
 Copy the whole directory to the cache host. Keep the collector and its Python helper executable:
 
@@ -18,7 +17,7 @@ ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workloa
 
 You don't need to install any Python packages, restart the daemon, or replace the cache module.
 
-## Configure the optional event trace
+## Configure workload events
 
 The collector can take VSC snapshots without any VCL changes. To collect object/tag and purge distributions as well (please!), first generate VCL logging for the header names used by the site:
 
@@ -87,9 +86,9 @@ Cachetag purge results are publication outcomes: `-1` means all requested tags w
 
 ## Collect
 
-When no key is supplied, the collector creates and reuses a protected local key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. That is enough to compare repeated runs from one account on one cache host.
+When no key is supplied, the collector generates a correlation key in memory for this run only. That is the privacy-first default and is sufficient for the aggregate report.
 
-Use one explicit HMAC key for every collection when you need to compare traces across cache hosts as well. Create the key once, copy it to each participating host through the operator's normal secret-management process, and keep it on those hosts:
+Only use an explicit HMAC key when you have also chosen `--retain-event-trace` and need to compare pseudonymous diagnostic IDs across runs or hosts. Create the key once, copy it through the operator's normal secret-management process, and keep it private:
 
 ```sh
 umask 077
@@ -126,24 +125,26 @@ If both tool families are installed, choose one with `--suite vinyl` or `--suite
 
 | Option | What it does | Use it when |
 | --- | --- | --- |
-| `--output DIR` | Writes the result directory to `DIR` instead of creating `./xkey-workload-UTC`. | You need a known destination, such as a mounted collection volume. |
+| `--output DIR` | Writes the result directory to `DIR` instead of creating a day-and-process-labelled `./xkey-workload-DATE-PID`. | You need a known destination, such as a mounted collection volume. |
 | `--duration SECONDS` | Sets how long the collector runs; the default is 86,400 seconds (24 hours). `0` runs until interrupted. | You want a week (`604800`), a defined event window, or a manually stopped run. |
 | `--interval SECONDS` | Sets the VSC snapshot interval; the default is 60 seconds. | You need finer-grained counter changes or want fewer snapshots for a very long run. |
 | `--max-output-bytes BYTES` | Caps accounted output at 2 GiB by default. Trace records count at their uncompressed size, so compression cannot hide growth. | You need a smaller safety envelope for an unattended run. |
-| `--max-events COUNT` | Retains at most 10 million parsed events by default. | You know the host has an unusually high event rate. |
+| `--max-events COUNT` | Processes at most 10 million retained event records by default, including the temporary records reduced into the aggregate. | You know the host has an unusually high event rate. |
 | `--min-free-bytes BYTES` | Stops collection before free space falls below 1 GiB by default. | The output filesystem needs a larger reserve. |
-| `--segment-bytes BYTES` | Rotates the compressed event trace after 64 MiB of uncompressed records by default. | You need smaller files for spooling or inspection. |
+| `--segment-bytes BYTES` | Rotates the compressed temporary or retained event trace after 64 MiB of uncompressed records by default. | You need smaller diagnostic files or bounded intermediate segments. |
 | `--event-sample-rate N` | Retains one of every `N` parsed events. The default `1` keeps every event. | Full event volume is too costly and a systematic sample is sufficient. |
 | `--limit-action stop\|drop` | `stop` ends the run with exit status 3 when a record or output cap is reached. `drop` keeps VSC sampling while reporting dropped events; low free space always stops writes. | You prefer continued counter sampling after the trace reaches its cap. |
 | `--instance NAME` | Passes `-n NAME` to the cache tools. | The cache daemon was started with a non-default `-n NAME` instance or the host runs several instances. |
 | `--suite` | Selects the command family: `auto`, `vinyl`, or `varnish`. `auto` prefers Vinyl when both are installed. | Both tool families are installed and you need to select the target explicitly. |
 | `--vmod` | Selects `xkey` or `cachetag` event and purge-result semantics. The default is `xkey`. | You are collecting from Cachetag rather than XKey. |
 | `--cachetag-object NAME` | Names the Cachetag namespace object used in generated VCL; the default is `tags`. | The site used another name in `new NAME = cachetag.namespace(...)`. |
-| `--node-id ID` | Adds an opaque node label to each event; the default is `local`. | You will combine results from several cache nodes. |
+| `--node-id ID` | Adds an opaque node label only to a retained diagnostic event trace; the default is `local`. | You explicitly retain and combine diagnostic traces from several nodes. |
 | `--tag-header HEADER` | Names the backend response header that contains object tags; the default is `xkey`. | The site uses a different tag header, such as `X-Cache-Tags`. |
 | `--purge-header HEADER` | Names the request header that contains purge tags; the default is `xkey-purge`. | The site's purge endpoint uses another header name. |
 | `--separator` | Chooses `xkey` (comma or whitespace), `comma`, or `whitespace`. The mode-specific defaults are `xkey` for XKey and `comma` for Cachetag. | The site uses a non-default Cachetag `sep` or treats whitespace as part of an XKey tag. |
-| `--hmac-key-file FILE` | Uses `FILE` instead of the persistent local HMAC key. | You need the same pseudonymous IDs across several cache hosts. |
+| `--hmac-key-file FILE` | Uses `FILE` instead of an ephemeral per-run in-memory key. | You explicitly retain diagnostic traces and need cross-run pseudonymous correlation. |
+| `--retain-event-trace` | Keeps rotated HMAC event segments containing exact timestamps, VXIDs, pseudonymous tag/object relationships, and the diagnostic node label. Off by default. | You are diagnosing the collector and accept the additional privacy risk. |
+| `--retain-diagnostics` | Keeps bounded tool stderr files. Off by default. | You are diagnosing cache-tool or VSL problems and will review the files locally. |
 | `--no-events` | Collects VSC snapshots without reading VCL workload logs or `ExpKill` events. | You want only counter time series or need to minimise log-reader overhead. |
 | `--print-vcl` | Prints the VCL logging blocks and exits without collecting data. | You are preparing the optional insert and purge event instrumentation. |
 | `--help` | Prints the command help and exits. | You want a quick reminder of the available options. |
@@ -156,12 +157,15 @@ The collector refuses an existing or symbolic-link output path. It creates the o
 
 The output directory contains:
 
-- `samples/*.json.gz`: gzip-compressed VSC snapshots, including `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters;
-- `trace/events-*.jsonl.gz`: rotated, gzip-compressed, HMAC-only insert, purge, and identifiable removal events, written by one serial writer;
+- `samples/*.json.gz`: gzip-compressed snapshots containing only normalized allowlisted `main.*`, `xkey.*` or `cachetag.*`, and aggregate `storage.*` counters;
 - `summary.json`: the derived distributions and caveats;
 - `manifest.json` and `README.txt`: collection metadata;
-- `capture-status.json`: resource-limit counters and the stop reason, if any;
-- `diagnostics/*.stderr`: bounded tool diagnostics.
+- `capture-status.json`: resource-limit, quality, coverage, and stop information.
+
+With explicit diagnostic options it can additionally contain:
+
+- `trace/events-*.jsonl.gz` with `--retain-event-trace`;
+- `diagnostics/*.stderr` with `--retain-diagnostics`.
 
 `summary.json` keeps four different populations visibly separate: captured fills, observed removals, captured inserts without a later identifiable removal, and true live inventory (reported as unavailable). Each derived metric is a record containing `value`, `coverage`, `confidence`, and `error`; a bare count or distribution is never silently presented as population-wide truth.
 
@@ -169,4 +173,4 @@ Reaching a cap with the default `--limit-action stop` returns exit status 3 afte
 
 Always check `manifest.json` or `capture-status.json` before using a result. A clean run has `state: complete`. Early log-reader exit, VSL overrun/abandonment, rejected input, queue loss, failed snapshots, truncated diagnostics, interruption, or limits produce `state: incomplete`, exit status 3 (or 130 for an interrupt), and `COLLECTION_INCOMPLETE.txt`. The summary repeats its quality state, sampling rate, retention fraction, drop counts, VSC coverage, and reasons; it never presents a partial run as an unqualified complete capture. An initialization failure leaves `state: failed` and `COLLECTION_FAILED.txt`.
 
-Check the directory before sharing, especially the VSC counter names, for any identifying data.
+The default report removes exact timestamps, VXIDs, top-tag IDs, event-level HMAC IDs, arbitrary VSC names, and diagnostic files. It reports workload shape in relative one-hour buckets and start/end dates in day buckets. Inspect it before sharing anyway; do not share diagnostic artifacts or a supplied HMAC key without a separate privacy decision.

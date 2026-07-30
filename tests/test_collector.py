@@ -37,6 +37,7 @@ class CollectorTests(unittest.TestCase):
             suite="vinyl", vmod="xkey", extended_name="Vinyl", node_id="local", separator="xkey",
             hmac_key_file=str(key), stat_command=str(stat_tool), ncsa_command=str(ncsa_tool),
             log_command=str(log_tool), events=True, max_output_bytes=1048576, max_events=max_events,
+            retain_event_trace=True, retain_diagnostics=True,
             min_free_bytes=0, segment_bytes=200, event_sample_rate=1, limit_action="stop",
             max_input_line_bytes=1048576, max_log_bytes=4096, queue_records=64, stat_timeout=2.0,
         )
@@ -64,6 +65,47 @@ class CollectorTests(unittest.TestCase):
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertEqual(manifest["state"], "complete")
             self.assertFalse((output / "COLLECTION_INCOMPLETE.txt").exists())
+
+    def test_default_artifact_is_aggregate_allowlisted_and_ephemeral(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = self.arguments(root)
+            args.hmac_key_file = ""
+            args.retain_event_trace = False
+            args.retain_diagnostics = False
+            result = collector.collect(args)
+            self.assertEqual(result, 0)
+            output = root / "collection"
+            self.assertFalse((output / "trace").exists())
+            self.assertFalse((output / "diagnostics").exists())
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["correlation_key_scope"], "ephemeral_single_run")
+            self.assertIn("started_at_bucket", manifest)
+            self.assertIn("ended_at_bucket", manifest)
+            self.assertNotIn("started_at", manifest)
+            self.assertNotIn("node_id", manifest)
+            summary_text = (output / "summary.json").read_text()
+            summary = json.loads(summary_text)
+            self.assertNotIn("node_id", summary)
+            self.assertNotIn("_hmac", summary_text)
+            with gzip.open(output / "samples" / "000000-start.json.gz", "rt", encoding="utf-8") as stream:
+                sample = json.load(stream)
+            self.assertEqual(sample["counters"], {"main.uptime": {"value": 1}})
+
+    def test_vsc_allowlist_aggregates_labels_without_retaining_them(self) -> None:
+        raw = json.dumps({
+            "MAIN.uptime": {"value": 10},
+            "CACHETAG.vcl_customer.secret_namespace.volatile_attached": {"value": 3},
+            "CACHETAG.vcl_customer.secret_namespace.index_memory_bytes": {"value": 100},
+            "SMF.customer_storage.g_bytes": {"value": 200},
+            "BACKEND.customer_api.happy": {"value": 7},
+        }).encode()
+        sanitized_text = collector.sanitize_vsc_snapshot(raw, "cachetag").decode()
+        sanitized = json.loads(sanitized_text)
+        self.assertEqual(sanitized["counters"]["cachetag.volatile_attached"]["value"], 3)
+        self.assertEqual(sanitized["counters"]["storage.g_bytes"]["value"], 200)
+        self.assertNotIn("customer", sanitized_text)
+        self.assertNotIn("BACKEND", sanitized_text)
 
     def test_event_limit_stops_collection_and_records_unknown_tail(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

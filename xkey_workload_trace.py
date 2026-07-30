@@ -238,7 +238,8 @@ def cachetag_committed_fill_deltas(samples: str | None) -> dict[str, Any] | None
         totals = {suffix: 0 for suffix in suffixes}
         found = False
         if isinstance(source, dict):
-            for name, entry in source.items():
+            counter_source = source.get("counters", source)
+            for name, entry in counter_source.items():
                 suffix = next((candidate for candidate in suffixes if str(name).endswith("." + candidate)), None)
                 if suffix is None:
                     continue
@@ -307,6 +308,7 @@ def summary(args: argparse.Namespace) -> int:
     purges_superseded_before_regeneration = 0
     removals_of_captured_inserts = 0
     unmatched_removals = 0
+    timed_events: list[tuple[float, str]] = []
 
     trace = Path(args.trace)
     paths = sorted(trace.glob("events-*.jsonl.gz")) if trace.is_dir() else [trace]
@@ -324,6 +326,9 @@ def summary(args: argparse.Namespace) -> int:
             continue
         event = str(record.get("event", "unknown"))
         events[event] += 1
+        event_stamp = seconds(record.get("at"))
+        if event_stamp is not None:
+            timed_events.append((event_stamp, event))
         if event in {"insert", "registration_attempt"}:
             stamp = seconds(record.get("at"))
             if event == "insert":
@@ -444,6 +449,14 @@ def summary(args: argparse.Namespace) -> int:
     stream_scope = "captured insert and purge stream" if vmod == "xkey" else "captured Cachetag registration-attempt and purge stream"
     regeneration_name = "purge_to_next_insert_seconds" if vmod == "xkey" else "purge_to_next_registration_attempt_seconds"
     regeneration_limitation = "Only purge→next-insert edges wholly observed inside the capture window are included." if vmod == "xkey" else "This pairs a purge with the next registration attempt, not with an observable committed fill."
+    coarse_buckets: list[dict[str, int]] = []
+    if timed_events:
+        first_stamp = min(stamp for stamp, _ in timed_events)
+        bucket_counts: dict[int, Counter[str]] = {}
+        for stamp, event in timed_events:
+            index = max(0, int((stamp - first_stamp) // 3600))
+            bucket_counts.setdefault(index, Counter())[event] += 1
+        coarse_buckets = [{"relative_hour": index, **dict(counts)} for index, counts in sorted(bucket_counts.items())]
     committed_fills = cachetag_committed_fill_deltas(getattr(args, "samples", None)) if vmod == "cachetag" else None
     cachetag_commits_section: dict[str, Any] | None = None
     if vmod == "cachetag":
@@ -464,7 +477,6 @@ def summary(args: argparse.Namespace) -> int:
     result = {
         "schema_version": 2,
         "vmod": vmod,
-        "node_id": args.node_id,
         "scope": {
             "description": "Captured event-stream cohorts are reported separately. No cohort is a complete live-cache inventory.",
             "limitations": [
@@ -475,6 +487,7 @@ def summary(args: argparse.Namespace) -> int:
             ],
         },
         "event_counts": derived_metric(dict(events), "all parsed trace records", sum(events.values()), "Counts exclude events not emitted, sampled out, dropped, or outside the collection window."),
+        "coarse_relative_time_buckets": derived_metric(coarse_buckets, "events with usable timestamps grouped into one-hour buckets relative to the first captured event", len(timed_events), "No exact wall-clock timestamp is retained in the aggregate report."),
         "captured_fill_stream" if vmod == "xkey" else "cachetag_registration_attempts": {
             "description": "All captured insert observations, including objects later removed." if vmod == "xkey" else "Calls logged before Cachetag add_header(); they describe intended registration sets but do not prove object commit.",
             "metrics": {
@@ -508,7 +521,6 @@ def summary(args: argparse.Namespace) -> int:
                 "tags_per_object": derived_metric(distribution(residual_tag_counts), residual_scope, len(residual_tag_counts)),
                 "objects_per_tag": derived_metric(distribution(fanout_values), residual_scope, len(fanout_values)),
                 "singleton_tag_count": derived_metric(sum(1 for value in fanout_values if value == 1), residual_scope, len(fanout_values)),
-                "top_20_tag_fanout": derived_metric([{"key_id_hmac": tag, "objects": count} for tag, count in fanout.most_common(20)], residual_scope, len(fanout_values)),
                 "distinct_exact_tag_sets": derived_metric(len(sets), residual_scope, len(objects)),
                 "objects_with_shared_exact_set": derived_metric(sum(count for count in set_refs.values() if count > 1), residual_scope, len(objects)),
                 "set_tag_pairs_if_exact_sets_shared": derived_metric(sum(len(keys) for keys in sets.values()), residual_scope, len(sets)),

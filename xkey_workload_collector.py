@@ -8,6 +8,7 @@ import gzip
 import json
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,16 @@ from pathlib import Path
 from typing import Any
 
 import xkey_workload_trace as trace
+
+
+MAIN_COUNTERS = {
+    "MAIN.uptime", "MAIN.n_object", "MAIN.n_objectcore", "MAIN.n_objecthead", "MAIN.cache_hit", "MAIN.cache_miss", "MAIN.n_lru_nuked", "MAIN.n_expired", "MAIN.s_sess", "MAIN.s_req", "MAIN.backend_req", "MAIN.fetch_failed", "MAIN.threads",
+}
+XKEY_COUNTERS = {"g_keys", "g_bytes", "g_hashhead_bytes", "g_ochead_bytes", "g_oclist_bytes"}
+CACHETAG_COUNTERS = {
+    "index_memory_bytes", "volatile_side_table_bytes", "volatile_object_table_bytes", "volatile_object_count_sidecar_bytes", "volatile_object_count_overflow_bytes", "volatile_objects", "volatile_edges", "volatile_inline_folds", "volatile_attached", "volatile_attach_failures", "parse_errors", "limit_rejections", "purgemap_entries", "purgemap_bytes", "purgemap_seq", "purgemap_prunes", "purgemap_pruned_entries", "purgemap_probe_hard_hits", "purgemap_probe_soft_hits", "purgemap_insert_probe_hits", "purgemap_fellow_attr_objects_written", "purgemap_fellow_attr_bytes_written", "purgemap_fellow_attr_absent", "purgemap_fellow_attr_invalid", "purgemap_fellow_attr_read_failures", "purgemap_volatile_fallback_attaches", "sweep_passes", "sweep_aborts", "sweep_scanned", "sweep_killed", "sweep_reduced",
+}
+STORAGE_COUNTERS = {"g_bytes", "g_space", "g_alloc", "g_free"}
 
 
 class CollectionLimit(Exception):
@@ -142,6 +153,37 @@ def tool_command(tool: str, instance: str, arguments: list[str]) -> list[str]:
     return command
 
 
+def sanitize_vsc_snapshot(raw: bytes, vmod: str) -> bytes:
+    source = json.loads(raw)
+    if not isinstance(source, dict):
+        raise ValueError("VSC snapshot is not a JSON object")
+    counters: dict[str, float | int] = {}
+    omitted = 0
+    for raw_name, entry in source.items():
+        name = str(raw_name)
+        value = entry.get("value") if isinstance(entry, dict) else entry
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            omitted += 1
+            continue
+        normalized: str | None = None
+        if name in MAIN_COUNTERS:
+            normalized = "main." + name.removeprefix("MAIN.")
+        else:
+            suffix = name.rsplit(".", 1)[-1]
+            if vmod == "xkey" and name.startswith("XKEY.") and suffix in XKEY_COUNTERS:
+                normalized = "xkey." + suffix
+            elif vmod == "cachetag" and name.startswith("CACHETAG.") and suffix in CACHETAG_COUNTERS:
+                normalized = "cachetag." + suffix
+            elif name.split(".", 1)[0] in {"SMA", "SMF", "SMU", "BUDDY"} and suffix in STORAGE_COUNTERS:
+                normalized = "storage." + suffix
+        if normalized is None:
+            omitted += 1
+            continue
+        counters[normalized] = counters.get(normalized, 0) + value
+    sanitized = {"schema_version": 1, "allowlist_version": 1, "counters": {name: {"value": value} for name, value in sorted(counters.items())}, "omitted_counter_count": omitted}
+    return (json.dumps(sanitized, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
 def read_stdout(stream: Any, kind: str, key: bytes, node_id: str, separator: str, vmod: str, output: queue.Queue[Any], counters: dict[str, int], lock: threading.Lock, maximum_line: int) -> None:
     while True:
         raw = stream.readline(maximum_line + 1)
@@ -191,7 +233,12 @@ def capture_stat(args: argparse.Namespace, name: str, budget: OutputBudget, diag
     diagnostic.write(completed.stderr)
     if completed.returncode != 0:
         return False
-    compressed = gzip.compress(completed.stdout)
+    try:
+        sanitized = sanitize_vsc_snapshot(completed.stdout, args.vmod)
+    except (json.JSONDecodeError, ValueError) as error:
+        diagnostic.write((str(error) + "\n").encode())
+        return False
+    compressed = gzip.compress(sanitized)
     write_atomic(Path(args.output) / "samples" / f"{name}.json.gz", compressed, budget)
     return True
 
@@ -239,14 +286,15 @@ def collect(args: argparse.Namespace) -> int:
         (output / "trace").mkdir(mode=0o700)
         (output / "diagnostics").mkdir(mode=0o700)
         budget = OutputBudget(output, args.max_output_bytes, args.min_free_bytes)
-        key = trace.load_key(args.hmac_key_file)
+        key = trace.load_key(args.hmac_key_file) if args.hmac_key_file else secrets.token_bytes(32)
         manifest = {
             "schema_version": 2,
             "state": "running",
             "vmod": args.vmod,
             "suite": args.suite,
-            "node_id": args.node_id,
-            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "started_at_bucket": time.strftime("%Y-%m-%d", time.gmtime()),
+            "correlation_key_scope": "operator_supplied" if args.hmac_key_file else "ephemeral_single_run",
+            "diagnostic_artifacts": {"event_trace": args.retain_event_trace, "tool_stderr": args.retain_diagnostics},
             "limits": {
                 "duration_seconds": args.duration,
                 "max_output_bytes": args.max_output_bytes,
@@ -258,7 +306,7 @@ def collect(args: argparse.Namespace) -> int:
             },
         }
         write_atomic(output / "manifest.json", (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode(), budget)
-        readme = "XKey workload collection\n\nTrace segments are gzip-compressed and HMAC-only. summary.json is an observed fill/event cohort, not live inventory.\n"
+        readme = "XKey/Cachetag workload collection\n\nsummary.json and allowlisted samples are the routine shareable aggregate report. Event traces and tool stderr exist only when explicitly retained. No cohort is live inventory.\n"
         write_atomic(output / "README.txt", readme.encode(), budget)
 
         diagnostics = {
@@ -461,13 +509,21 @@ def collect(args: argparse.Namespace) -> int:
         }
         write_atomic(output / "capture-status.json", (json.dumps(status, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
         make_summary(output, args.node_id, args.vmod, budget, capture_quality)
+        if not args.retain_event_trace:
+            for path in (output / "trace").glob("*"):
+                path.unlink()
+            (output / "trace").rmdir()
+        if not args.retain_diagnostics:
+            for path in (output / "diagnostics").glob("*"):
+                path.unlink()
+            (output / "diagnostics").rmdir()
         if collection_state != "complete":
             warning = "INCOMPLETE COLLECTION\n\nsummary.json is marked incomplete. Inspect capture-status.json before using its metrics.\n"
             write_atomic(output / "COLLECTION_INCOMPLETE.txt", warning.encode(), budget, final=True)
         return_code = 130 if interrupted else (3 if collection_state != "complete" else 0)
         manifest.update({
             "state": collection_state,
-            "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ended_at_bucket": time.strftime("%Y-%m-%d", time.gmtime()),
             "elapsed_seconds": elapsed,
             "end_reason": end_reason,
             "exit_status": return_code,
@@ -489,7 +545,7 @@ def collect(args: argparse.Namespace) -> int:
             except OSError:
                 pass
         if manifest is not None and budget is not None:
-            manifest.update({"state": "failed", "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "failure": type(error).__name__})
+            manifest.update({"state": "failed", "ended_at_bucket": time.strftime("%Y-%m-%d", time.gmtime()), "failure": type(error).__name__})
             try:
                 write_atomic(output / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
             except (OSError, CollectionLimit):
@@ -515,11 +571,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--extended-name", required=True)
     parser.add_argument("--node-id", default="local")
     parser.add_argument("--separator", choices=("xkey", "comma", "whitespace"), default="xkey")
-    parser.add_argument("--hmac-key-file", required=True)
+    parser.add_argument("--hmac-key-file")
     parser.add_argument("--stat-command", required=True)
     parser.add_argument("--ncsa-command")
     parser.add_argument("--log-command")
     parser.add_argument("--events", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--retain-event-trace", action="store_true")
+    parser.add_argument("--retain-diagnostics", action="store_true")
     parser.add_argument("--max-output-bytes", type=int, default=2147483648)
     parser.add_argument("--max-events", type=int, default=10000000)
     parser.add_argument("--min-free-bytes", type=int, default=1073741824)

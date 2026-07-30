@@ -18,11 +18,11 @@ The most useful workload collections you can provide are: a normal 24-hour perio
 ```mermaid
 flowchart LR
     Cache["Varnish Cache or Vinyl Cache"]
-    Stats["VSC counters\nMAIN.*, XKEY.*, storage, VMODs"]
+    Stats["Allowlisted VSC counters\nnormalized, labels removed"]
     VSL["VCL workload logs\nobject XID, tags, purge result"]
     Expiry["ExpKill logs\nexpiry, LRU, replacement"]
-    Collector["Collector\nHMACs tags and object IDs"]
-    Trace["Shareable output\ncompressed samples and trace, summary.json"]
+    Collector["Collector\naggregates with a per-run key"]
+    Trace["Shareable output\naggregate summary and samples"]
 
     Cache --> Stats --> Collector
     Cache --> VSL --> Collector
@@ -32,7 +32,7 @@ flowchart LR
 
 ## What the script collects
 
-At the interval you choose, the collector writes a gzip-compressed JSON VSC snapshot. It includes the cache's `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters. Those snapshots show live object and key counts, index-memory gauges, eviction, and counter rates over time.
+At the interval you choose, the collector writes a gzip-compressed, allowlisted VSC snapshot. It keeps selected `MAIN`, XKey or Cachetag, and aggregate storage values under fixed names; backend, storage, namespace, VCL, and other operator-selected labels are omitted. Those snapshots show useful object, key, index-memory, eviction, and counter rates without copying every installed counter.
 
 If you add the small VCL snippet shown by `--print-vcl`, the collector also records cache fills, hard and soft purge requests with their reported match counts, and `ExpKill` removals where it can identify the object. It writes these results to `summary.json`:
 
@@ -47,7 +47,7 @@ For interning decisions, the summary also crosses tag length with observed reuse
 
 Cachetag mode does not pretend its API is XKey-shaped. It records `add()`/`add_header()` calls as registration attempts, then reports successful committed fills separately from aggregate `volatile_attached` and `purgemap_fellow_attr_objects_written` counter deltas. Cachetag purge result `-1` means the requested tag history was published, never a matched-object count. A `purge_header()` result of `-4` is recorded as “partial possible” with an unknown published-tag count because an earlier prefix may already have succeeded.
 
-The event trace follows tagged backend responses seen while the collector is running. The summary deliberately separates all captured fills, observed removals, and captured inserts without a later identifiable removal. It labels true live inventory as unavailable: `xkey` can't list object-to-tag links that existed before collection started, and not every removal exposes an object ID. Every derived metric carries its included-record coverage, confidence classification, error bounds, and limitations instead of implying population-wide certainty.
+The event stream follows tagged backend responses seen while the collector is running. By default it is reduced to aggregates and deleted before the report is finalised. The summary deliberately separates all captured fills, observed removals, and captured inserts without a later identifiable removal. It labels true live inventory as unavailable: `xkey` can't list object-to-tag links that existed before collection started, and not every removal exposes an object ID. Every derived metric carries its included-record coverage, confidence classification, error bounds, and limitations instead of implying population-wide certainty.
 
 The collector is safe to leave unattended: one supervisor owns both log readers, serialises every event through one writer, rotates gzip-compressed trace segments, and stops at configured event, output, or free-disk limits. The defaults retain at most 10 million events, account for at most 2 GiB of managed output, keep at least 1 GiB free, and rotate after 64 MiB of uncompressed trace data. A finite 24-hour duration remains the default; `--duration 0` removes only the time limit, not the resource limits.
 
@@ -55,11 +55,13 @@ A finalised directory is not automatically a complete capture. The collector det
 
 ## Privacy
 
-I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. Before it writes a trace segment, the collector converts object IDs and tag strings to HMAC-SHA-256 identifiers. The result directory never contains URLs, raw tags, request headers, or the HMAC key.
+I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. The default final report contains aggregates, normalized allowlisted counters, relative one-hour workload buckets, and day-level start/end buckets. It contains no URLs, raw or pseudonymous tags, object IDs, VXIDs, exact timestamps, top-tag identifiers, request headers, arbitrary VSC labels, or HMAC key.
+
+The default HMAC correlation key is generated in memory for one run and then lost. `--retain-event-trace` explicitly keeps rotated HMAC event segments containing pseudonymous relationships, exact timestamps, VXIDs, and the diagnostic node label; treat that output as privacy-sensitive. `--retain-diagnostics` similarly keeps tool stderr. `--hmac-key-file` is an additional explicit choice for cross-run diagnostic correlation and is unnecessary for routine aggregate reports.
 
 The collector refuses to reuse an existing output path, creates the result directory with mode `0700`, and creates its files with mode `0600`. This prevents accidental overwrite and limits access to the collecting account.
 
-Unless you pass `--hmac-key-file`, the collector creates and reuses a protected key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. This makes repeated runs from the same account comparable. Keep that key, or any key supplied with `--hmac-key-file`, private. Please give the VSC snapshots a final sanity check before sharing: counter names can include instance, backend, or VMOD labels chosen by the operator.
+The routine counter snapshots expose only fixed allowlisted names, but please still inspect any report before sharing. Diagnostic artifacts are deliberately not part of the normal shareable result.
 
 ## Installation
 
