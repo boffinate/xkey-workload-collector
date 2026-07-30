@@ -43,6 +43,8 @@ If you add the small VCL snippet shown by `--print-vcl`, the collector also reco
 - keys and matched objects per purge, split by hard/soft mode;
 - observable removal reasons and observed lifetimes.
 
+For interning decisions, the summary also crosses tag length with observed reuse and set size with exact-set reuse. It compares tag-string bytes across captured references with bytes across distinct observed tags, compares all object↔tag pairs with distinct set↔tag pairs, separates new from returning tags and sets, measures singleton churn, distinguishes recurring from single-use purge tags, and reports purge-to-next-fill timing where both edges are observed.
+
 The event trace follows tagged backend responses seen while the collector is running. It's not a complete cache inventory as `xkey` can't list the object-to-tag links that existed before collection started.
 
 The collector is safe to leave unattended: one supervisor owns both log readers, serialises every event through one writer, rotates gzip-compressed trace segments, and stops at configured event, output, or free-disk limits. The defaults retain at most 10 million events, account for at most 2 GiB of managed output, keep at least 1 GiB free, and rotate after 64 MiB of uncompressed trace data. A finite 24-hour duration remains the default; `--duration 0` removes only the time limit, not the resource limits.

@@ -175,6 +175,14 @@ def seconds(value: Any) -> float | None:
     return stamp
 
 
+def tag_length_bucket(length: int) -> str:
+    for maximum in (8, 16, 32, 64, 128, 256, 512):
+        if length <= maximum:
+            minimum = 1 if maximum == 8 else maximum // 2 + 1
+            return f"{minimum}-{maximum}"
+    return "513+"
+
+
 def summary(args: argparse.Namespace) -> int:
     objects: dict[str, dict[str, Any]] = {}
     inserted_at: dict[str, float] = {}
@@ -192,6 +200,19 @@ def summary(args: argparse.Namespace) -> int:
     matched: list[float] = []
     lifetimes: list[float] = []
     duplicate_tokens = 0
+    stream_tag_references: Counter[str] = Counter()
+    stream_tag_lengths: dict[str, int] = {}
+    stream_set_references: Counter[str] = Counter()
+    stream_set_sizes: dict[str, int] = {}
+    new_tag_observations = 0
+    returning_tag_references = 0
+    new_set_observations = 0
+    returning_set_references = 0
+    purge_tag_references: Counter[str] = Counter()
+    pending_purge: dict[str, float] = {}
+    purge_to_next_insert: list[float] = []
+    purge_tag_occurrences_with_time = 0
+    purges_superseded_before_regeneration = 0
 
     trace = Path(args.trace)
     paths = sorted(trace.glob("events-*.jsonl.gz")) if trace.is_dir() else [trace]
@@ -219,6 +240,26 @@ def summary(args: argparse.Namespace) -> int:
             input_counts.append(record.get("key_count_input", 0))
             unique_counts.append(record.get("key_count_unique", 0))
             duplicate_tokens += record.get("key_count_input", 0) - record.get("key_count_unique", 0)
+            key_ids = record.get("key_id_hmac", [])
+            key_lengths = record.get("key_lengths_bytes", [])
+            for index, key_id in enumerate(key_ids):
+                if stream_tag_references[key_id]:
+                    returning_tag_references += 1
+                else:
+                    new_tag_observations += 1
+                stream_tag_references[key_id] += 1
+                if index < len(key_lengths):
+                    stream_tag_lengths.setdefault(key_id, int(key_lengths[index]))
+                if stamp is not None and key_id in pending_purge and stamp >= pending_purge[key_id]:
+                    purge_to_next_insert.append(stamp - pending_purge.pop(key_id))
+            set_id = record.get("set_id_hmac", "")
+            if set_id:
+                if stream_set_references[set_id]:
+                    returning_set_references += 1
+                else:
+                    new_set_observations += 1
+                stream_set_references[set_id] += 1
+                stream_set_sizes.setdefault(set_id, len(key_ids))
             for source, target in (("object_bytes", object_bytes), ("ttl_seconds", ttl), ("grace_seconds", grace), ("keep_seconds", keep)):
                 if record.get(source) is not None:
                     target.append(record[source])
@@ -234,6 +275,14 @@ def summary(args: argparse.Namespace) -> int:
             purge_counts.append(record.get("key_count_unique", 0))
             if record.get("matched_objects") is not None:
                 matched.append(record["matched_objects"])
+            purge_stamp = seconds(record.get("at"))
+            for key_id in record.get("key_id_hmac", []):
+                purge_tag_references[key_id] += 1
+                if purge_stamp is not None:
+                    purge_tag_occurrences_with_time += 1
+                    if key_id in pending_purge:
+                        purges_superseded_before_regeneration += 1
+                    pending_purge[key_id] = purge_stamp
 
     fanout: Counter[str] = Counter()
     sets: dict[str, list[str]] = {}
@@ -246,6 +295,34 @@ def summary(args: argparse.Namespace) -> int:
         sets.setdefault(set_id, key_ids)
 
     fanout_values = list(fanout.values())
+    length_reuse: dict[str, dict[str, Any]] = {}
+    for key_id, references in stream_tag_references.items():
+        bucket = tag_length_bucket(stream_tag_lengths.get(key_id, 0))
+        entry = length_reuse.setdefault(bucket, {"tag_length_bucket_bytes": bucket, "distinct_tags": 0, "object_tag_references": 0, "singleton_tags": 0})
+        entry["distinct_tags"] += 1
+        entry["object_tag_references"] += references
+        entry["singleton_tags"] += int(references == 1)
+    for entry in length_reuse.values():
+        entry["mean_references_per_distinct_tag"] = entry["object_tag_references"] / entry["distinct_tags"]
+
+    set_size_reuse: dict[int, dict[str, Any]] = {}
+    for set_id, references in stream_set_references.items():
+        size = stream_set_sizes[set_id]
+        entry = set_size_reuse.setdefault(size, {"tags_per_set": size, "distinct_sets": 0, "object_references": 0, "reused_sets": 0})
+        entry["distinct_sets"] += 1
+        entry["object_references"] += references
+        entry["reused_sets"] += int(references > 1)
+    for entry in set_size_reuse.values():
+        entry["mean_references_per_distinct_set"] = entry["object_references"] / entry["distinct_sets"]
+
+    referenced_tag_bytes = sum(stream_tag_lengths.get(key_id, 0) * references for key_id, references in stream_tag_references.items())
+    distinct_tag_bytes = sum(stream_tag_lengths.values())
+    object_tag_pairs = sum(stream_tag_references.values())
+    distinct_set_tag_pairs = sum(stream_set_sizes.values())
+    distinct_stream_tags = len(stream_tag_references)
+    distinct_stream_sets = len(stream_set_references)
+    recurring_purge_tags = sum(1 for references in purge_tag_references.values() if references > 1)
+    rotating_purge_tags = sum(1 for references in purge_tag_references.values() if references == 1)
     result = {
         "schema_version": 1,
         "node_id": args.node_id,
@@ -269,6 +346,53 @@ def summary(args: argparse.Namespace) -> int:
             "distinct_sets": len(sets),
             "objects_with_shared_set": sum(count for count in set_refs.values() if count > 1),
             "pairs_if_sets_interned": sum(len(keys) for keys in sets.values()),
+        },
+        "interning_measurements": {
+            "scope": "Captured insert and purge stream; these are observed reference economics, not simultaneous live-cache memory.",
+            "tag_length_by_observed_reuse": sorted(length_reuse.values(), key=lambda entry: int(entry["tag_length_bucket_bytes"].split("-")[0].rstrip("+"))),
+            "set_size_by_exact_set_reuse": sorted(set_size_reuse.values(), key=lambda entry: entry["tags_per_set"]),
+            "tag_string_bytes": {
+                "across_object_tag_references": referenced_tag_bytes,
+                "across_distinct_observed_tags": distinct_tag_bytes,
+                "difference_if_distinct_tags_shared": referenced_tag_bytes - distinct_tag_bytes,
+                "reference_to_distinct_ratio": referenced_tag_bytes / distinct_tag_bytes if distinct_tag_bytes else None,
+            },
+            "object_tag_edges": {
+                "object_tag_pairs_across_inserts": object_tag_pairs,
+                "distinct_set_tag_pairs": distinct_set_tag_pairs,
+                "difference_if_exact_sets_shared": object_tag_pairs - distinct_set_tag_pairs,
+                "reference_to_distinct_set_edge_ratio": object_tag_pairs / distinct_set_tag_pairs if distinct_set_tag_pairs else None,
+            },
+            "churn": {
+                "tags": {
+                    "new_distinct_observations": new_tag_observations,
+                    "returning_references": returning_tag_references,
+                    "new_fraction_of_references": new_tag_observations / object_tag_pairs if object_tag_pairs else None,
+                    "singleton_distinct_tags": sum(1 for references in stream_tag_references.values() if references == 1),
+                    "singleton_fraction_of_distinct_tags": sum(1 for references in stream_tag_references.values() if references == 1) / distinct_stream_tags if distinct_stream_tags else None,
+                },
+                "sets": {
+                    "new_distinct_observations": new_set_observations,
+                    "returning_references": returning_set_references,
+                    "new_fraction_of_references": new_set_observations / sum(stream_set_references.values()) if stream_set_references else None,
+                    "singleton_distinct_sets": sum(1 for references in stream_set_references.values() if references == 1),
+                    "singleton_fraction_of_distinct_sets": sum(1 for references in stream_set_references.values() if references == 1) / distinct_stream_sets if distinct_stream_sets else None,
+                },
+            },
+            "purge_tag_rotation": {
+                "distinct_purge_tags": len(purge_tag_references),
+                "recurring_distinct_tags": recurring_purge_tags,
+                "rotating_single_use_distinct_tags": rotating_purge_tags,
+                "recurring_tag_references": sum(references for references in purge_tag_references.values() if references > 1),
+                "single_use_tag_references": rotating_purge_tags,
+            },
+            "purge_to_next_insert_seconds": {
+                "eligible_purge_tag_occurrences": purge_tag_occurrences_with_time,
+                "observed_next_inserts": len(purge_to_next_insert),
+                "superseded_by_later_purge": purges_superseded_before_regeneration,
+                "pending_without_later_insert_at_end": len(pending_purge),
+                "distribution": distribution(purge_to_next_insert),
+            },
         },
         "input_quality": {
             "tag_lengths_bytes": distribution(lengths),
@@ -316,5 +440,4 @@ if __name__ == "__main__":
     except (OSError, ValueError) as error:
         print("xkey_workload_trace: " + str(error), file=sys.stderr)
         raise SystemExit(2)
-
 
