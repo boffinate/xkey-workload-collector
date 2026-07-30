@@ -38,6 +38,7 @@ Options:
   --retain-event-trace     Keep HMAC event segments (privacy-sensitive diagnostic)
   --retain-diagnostics     Keep bounded tool stderr files
   --no-events              Collect VSC snapshots only
+  --dry-run                Print the exact collection/privacy plan and exit
   --print-vcl              Print instrumentation to add beside XKey calls
   -h, --help               Show help
 
@@ -72,6 +73,7 @@ hmac_key_file=
 events=1
 retain_event_trace=0
 retain_diagnostics=0
+dry_run=0
 print_vcl=0
 
 while [ $# -gt 0 ]; do
@@ -102,6 +104,7 @@ while [ $# -gt 0 ]; do
 		--retain-event-trace) retain_event_trace=1; shift ;;
 		--retain-diagnostics) retain_diagnostics=1; shift ;;
 		--no-events) events=0; shift ;;
+		--dry-run) dry_run=1; shift ;;
 		--print-vcl) print_vcl=1; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*) die "unknown option: $1" ;;
@@ -134,6 +137,7 @@ case $purge_header in [A-Za-z0-9]*) ;; *) die "--purge-header contains character
 case $purge_header in *[!A-Za-z0-9_-]*) die "--purge-header contains characters unsafe for generated VCL" ;; esac
 case $cachetag_object in [A-Za-z_]* ) ;; *) die "--cachetag-object must be a VCL identifier" ;; esac
 case $cachetag_object in *[!A-Za-z0-9_]*) die "--cachetag-object must be a VCL identifier" ;; esac
+[ "$dry_run" -eq 0 ] || [ "$print_vcl" -eq 0 ] || die "--dry-run and --print-vcl are separate actions"
 
 if [ "$print_vcl" -eq 1 ]; then
 	if [ "$vmod" = cachetag ]; then
@@ -193,9 +197,23 @@ fi
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 helper=$script_dir/xkey_workload_trace.py
 collector=$script_dir/xkey_workload_collector.py
+reporter=$script_dir/xkey_workload_report.py
 [ -r "$helper" ] || die "missing helper: $helper"
 [ -r "$collector" ] || die "missing supervisor: $collector"
+[ -r "$reporter" ] || die "missing report tool: $reporter"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
+
+if [ "$dry_run" -eq 1 ]; then
+	event_arg=--events
+	[ "$events" -eq 1 ] || event_arg=--no-events
+	retain_event_arg=
+	retain_diagnostics_arg=
+	hmac_arg=
+	[ "$retain_event_trace" -eq 0 ] || retain_event_arg=--retain-event-trace
+	[ "$retain_diagnostics" -eq 0 ] || retain_diagnostics_arg=--retain-diagnostics
+	[ -z "$hmac_key_file" ] || hmac_arg=--hmac-key-file=$hmac_key_file
+	exec python3 "$reporter" dry-run --vmod "$vmod" --suite "$suite" --duration "$duration" --interval "$interval" --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" "$event_arg" $retain_event_arg $retain_diagnostics_arg $hmac_arg
+fi
 
 find_command() {
 	for candidate in "$@"; do

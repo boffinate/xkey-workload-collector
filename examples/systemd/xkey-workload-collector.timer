@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect one local Cachetag workload report each week
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+Unit=xkey-workload-collector.service
+
+[Install]
+WantedBy=timers.target

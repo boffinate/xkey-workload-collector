@@ -12,7 +12,7 @@ Copy the whole directory to the cache host. Keep the collector and its Python he
 
 ```sh
 scp -r xkey-workload-collector cache-host:/opt/
-ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workload.sh xkey_workload_collector.py xkey_workload_trace.py'
+ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workload.sh xkey_workload_collector.py xkey_workload_trace.py xkey_workload_report.py'
 ```
 
 You don't need to install any Python packages, restart the daemon, or replace the cache module.
@@ -97,6 +97,14 @@ openssl rand -hex 32 > /root/xkey-workload-hmac.key
 
 Please, never include your key in the archive you send me!
 
+Before starting anything, inspect the exact plan. This does not discover cache tools, start readers, or write files:
+
+```sh
+./collect-xkey-workload.sh --dry-run --vmod cachetag --duration 86400
+```
+
+The JSON lists every normalized VSC name, aggregate metric group, limit, routine/diagnostic artifact, excluded privacy field, and confirms `network_or_upload: false`.
+
 The collector runs in the foreground until its `--duration` expires, so start each long run in a persistent session. The commands below use `tmux`; detach with `Ctrl-b d` and reconnect with `tmux attach -t SESSION`. `screen` works too. On a managed Linux host, a transient `systemd-run` service is usually a better fit than a terminal session.
 
 ### Normal 24-hour period
@@ -146,6 +154,7 @@ If both tool families are installed, choose one with `--suite vinyl` or `--suite
 | `--retain-event-trace` | Keeps rotated HMAC event segments containing exact timestamps, VXIDs, pseudonymous tag/object relationships, and the diagnostic node label. Off by default. | You are diagnosing the collector and accept the additional privacy risk. |
 | `--retain-diagnostics` | Keeps bounded tool stderr files. Off by default. | You are diagnosing cache-tool or VSL problems and will review the files locally. |
 | `--no-events` | Collects VSC snapshots without reading VCL workload logs or `ExpKill` events. | You want only counter time series or need to minimise log-reader overhead. |
+| `--dry-run` | Prints the resolved collection/privacy plan without finding cache tools, starting readers, or writing files. | You want to review the exact allowlist, artifacts, limits, and exclusions first. |
 | `--print-vcl` | Prints the VCL logging blocks and exits without collecting data. | You are preparing the optional insert and purge event instrumentation. |
 | `--help` | Prints the command help and exits. | You want a quick reminder of the available options. |
 
@@ -174,3 +183,47 @@ Reaching a cap with the default `--limit-action stop` returns exit status 3 afte
 Always check `manifest.json` or `capture-status.json` before using a result. A clean run has `state: complete`. Early log-reader exit, VSL overrun/abandonment, rejected input, queue loss, failed snapshots, truncated diagnostics, interruption, or limits produce `state: incomplete`, exit status 3 (or 130 for an interrupt), and `COLLECTION_INCOMPLETE.txt`. The summary repeats its quality state, sampling rate, retention fraction, drop counts, VSC coverage, and reasons; it never presents a partial run as an unqualified complete capture. An initialization failure leaves `state: failed` and `COLLECTION_FAILED.txt`.
 
 The default report removes exact timestamps, VXIDs, top-tag IDs, event-level HMAC IDs, arbitrary VSC names, and diagnostic files. It reports workload shape in relative one-hour buckets and start/end dates in day buckets. Inspect it before sharing anyway; do not share diagnostic artifacts or a supplied HMAC key without a separate privacy decision.
+
+## Inspect, summarize, redact, and delete
+
+Inspect completeness, coverage, size, and privacy findings:
+
+```sh
+./xkey_workload_report.py inspect ./xkey-workload-20260730-12345
+```
+
+Print a terse decision view with fill/attempt count, tag/set reuse ratios, purge count, Cachetag commits where available, and capture quality:
+
+```sh
+./xkey_workload_report.py summarize ./xkey-workload-20260730-12345
+```
+
+Make a new aggregate-only copy. This re-allowlists samples and removes traces, stderr, exact-time/identifier fields, and HMAC fields even when the source was a diagnostic collection:
+
+```sh
+./xkey_workload_report.py redact ./xkey-workload-20260730-12345 --output ./shareable-cachetag-report
+./xkey_workload_report.py inspect ./shareable-cachetag-report
+```
+
+Deletion is intentionally guarded. The target must be a real directory with `manifest.json`, cannot be the filesystem root, home, or current directory, and requires `delete:` plus the exact basename:
+
+```sh
+./xkey_workload_report.py delete ./xkey-workload-20260730-12345 --confirm delete:xkey-workload-20260730-12345
+```
+
+Successful deletion is permanent. None of these commands uploads anything.
+
+## Weekly systemd example
+
+The examples in `examples/systemd/` run one bounded 24-hour Cachetag collection weekly with up to six hours of schedule jitter. Copy and review them first:
+
+```sh
+sudo install -d -m 0700 -o vinyl -g vinyl /var/lib/xkey-workload-collector
+sudo install -m 0644 examples/systemd/xkey-workload-collector.service /etc/systemd/system/
+sudo install -m 0644 examples/systemd/xkey-workload-collector.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now xkey-workload-collector.timer
+systemctl list-timers xkey-workload-collector.timer
+```
+
+Adapt `User`, `Group`, `WorkingDirectory`, `ReadWritePaths`, tool suite, VMOD mode, and duration to the host. The service account needs read access to the target cache shared memory and write access only to the report directory. `UMask=0077`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, a 25-hour runtime cap, `Persistent=true`, and timer jitter are included. The timer only creates local reports; review and share them manually.

@@ -53,6 +53,8 @@ The collector is safe to leave unattended: one supervisor owns both log readers,
 
 A finalised directory is not automatically a complete capture. The collector detects early `vinylncsa`/`vinyllog` exit, VSL overrun or abandonment diagnostics, parser rejection, queue loss, failed VSC snapshots, resource limits, interrupts, and truncated diagnostics. `manifest.json`, `capture-status.json`, and `summary.json` all carry the resulting state and coverage. An incomplete run also contains `COLLECTION_INCOMPLETE.txt` and exits non-zero, so automation cannot silently mistake a partial trace for complete evidence.
 
+Operator commands cover the whole local workflow: `--dry-run` shows the exact allowlist, limits, artifacts, exclusions, and absence of networking; `xkey_workload_report.py inspect` checks completeness and privacy; `summarize` prints the small decision view; `redact` makes an aggregate-only copy; and guarded `delete` requires the collection manifest plus an exact confirmation token. There is deliberately no upload command.
+
 ## Privacy
 
 I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. The default final report contains aggregates, normalized allowlisted counters, relative one-hour workload buckets, and day-level start/end buckets. It contains no URLs, raw or pseudonymous tags, object IDs, VXIDs, exact timestamps, top-tag identifiers, request headers, arbitrary VSC labels, or HMAC key.

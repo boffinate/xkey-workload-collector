@@ -1,0 +1,21 @@
+[Unit]
+Description=Collect a bounded local Cachetag workload report
+Documentation=https://github.com/boffinate/xkey-workload-collector
+After=vinyl.service
+
+[Service]
+Type=exec
+User=vinyl
+Group=vinyl
+WorkingDirectory=/var/lib/xkey-workload-collector
+UMask=0077
+ExecStart=/opt/xkey-workload-collector/collect-xkey-workload.sh --vmod cachetag --suite vinyl --duration 86400
+RuntimeMaxSec=25h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/xkey-workload-collector
+
+[Install]
+WantedBy=multi-user.target
