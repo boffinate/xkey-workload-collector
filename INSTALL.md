@@ -147,4 +147,6 @@ The output directory contains:
 
 Reaching a cap with the default `--limit-action stop` returns exit status 3 after finalising the trace, status, and summary. With `--limit-action drop`, the status records discarded events and the run continues to its duration unless the free-space floor is reached.
 
+Always check `manifest.json` or `capture-status.json` before using a result. A clean run has `state: complete`. Early log-reader exit, VSL overrun/abandonment, rejected input, queue loss, failed snapshots, truncated diagnostics, interruption, or limits produce `state: incomplete`, exit status 3 (or 130 for an interrupt), and `COLLECTION_INCOMPLETE.txt`. The summary repeats its quality state, sampling rate, retention fraction, drop counts, VSC coverage, and reasons; it never presents a partial run as an unqualified complete capture. An initialization failure leaves `state: failed` and `COLLECTION_FAILED.txt`.
+
 Check the directory before sharing, especially the VSC counter names, for any identifying data.

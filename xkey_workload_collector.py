@@ -38,7 +38,8 @@ class OutputBudget:
         ceiling = self.maximum if final else self.maximum - self.final_reserve
         if amount < 0 or self.used + amount > ceiling:
             raise CollectionLimit("max_output_bytes")
-        if shutil.disk_usage(self.root).free - amount < self.minimum_free:
+        free_reserve = self.minimum_free if final else self.minimum_free + self.final_reserve
+        if shutil.disk_usage(self.root).free - amount < free_reserve:
             raise CollectionLimit("min_free_bytes")
         self.used += amount
 
@@ -107,12 +108,15 @@ class BoundedDiagnostic:
         self.budget = budget
         self.written = 0
         self.dropped = 0
+        self.loss_markers = 0
         self.lock = threading.Lock()
         self.stream = path.open("wb", buffering=0)
         os.chmod(path, 0o600)
 
     def write(self, data: bytes) -> None:
         with self.lock:
+            lowered = data.lower()
+            self.loss_markers += lowered.count(b"overrun") + lowered.count(b"abandon")
             available = max(0, self.maximum - self.written)
             kept = data[:available]
             self.dropped += len(data) - len(kept)
@@ -162,12 +166,16 @@ def read_stdout(stream: Any, kind: str, key: bytes, node_id: str, separator: str
         except queue.Full:
             with lock:
                 counters["queue_dropped"] += 1
-    output.put(("eof", kind))
+    try:
+        output.put_nowait(("eof", kind))
+    except queue.Full:
+        with lock:
+            counters["eof_notifications_dropped"] += 1
 
 
 def read_stderr(stream: Any, diagnostic: BoundedDiagnostic) -> None:
     while True:
-        data = stream.read(65536)
+        data = stream.readline(65536)
         if not data:
             break
         diagnostic.write(data)
@@ -199,7 +207,7 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=3)
 
 
-def make_summary(output: Path, node_id: str, budget: OutputBudget) -> None:
+def make_summary(output: Path, node_id: str, budget: OutputBudget, capture_quality: dict[str, Any]) -> None:
     with tempfile.NamedTemporaryFile(prefix="xkey-summary-", suffix=".json", dir=output.parent, delete=False) as temporary:
         temporary_path = Path(temporary.name)
     try:
@@ -207,7 +215,9 @@ def make_summary(output: Path, node_id: str, budget: OutputBudget) -> None:
         result = trace.summary(namespace)
         if result != 0:
             raise RuntimeError("summary generation failed")
-        data = temporary_path.read_bytes()
+        summary = json.loads(temporary_path.read_text(encoding="utf-8"))
+        summary["capture_quality"] = capture_quality
+        data = (json.dumps(summary, indent=2, sort_keys=True) + "\n").encode()
         write_atomic(output / "summary.json", data, budget, final=True)
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -217,6 +227,11 @@ def collect(args: argparse.Namespace) -> int:
     output = Path(args.output)
     if output.exists() or output.is_symlink():
         raise ValueError(f"output path already exists: {output}")
+    budget: OutputBudget | None = None
+    manifest: dict[str, Any] | None = None
+    diagnostics: dict[str, BoundedDiagnostic] = {}
+    writer: RotatingTraceWriter | None = None
+    processes: dict[str, subprocess.Popen[bytes]] = {}
     old_umask = os.umask(0o077)
     try:
         output.mkdir(mode=0o700)
@@ -226,7 +241,8 @@ def collect(args: argparse.Namespace) -> int:
         budget = OutputBudget(output, args.max_output_bytes, args.min_free_bytes)
         key = trace.load_key(args.hmac_key_file)
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "state": "running",
             "suite": args.suite,
             "node_id": args.node_id,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -255,11 +271,12 @@ def collect(args: argparse.Namespace) -> int:
             "removals_lines": 0, "removals_oversized": 0, "removals_rejected": 0,
             "queue_dropped": 0, "sampled_out": 0, "limit_dropped": 0,
             "records_observed": 0, "records_written": 0, "vsc_samples": 0, "vsc_failures": 0,
+            "eof_notifications_dropped": 0,
         }
         counters_lock = threading.Lock()
-        processes: list[subprocess.Popen[bytes]] = []
         threads: list[threading.Thread] = []
         limit_reason: str | None = None
+        end_reason = "duration_completed"
         interrupted = False
 
         if not capture_stat(args, "000000-start", budget, diagnostics["stats"]):
@@ -274,7 +291,7 @@ def collect(args: argparse.Namespace) -> int:
             )
             for kind, command in producer_specs:
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                processes.append(process)
+                processes[kind] = process
                 assert process.stdout is not None and process.stderr is not None
                 stdout_thread = threading.Thread(target=read_stdout, args=(process.stdout, kind, key, args.node_id, args.separator, records, counters, counters_lock, args.max_input_line_bytes), daemon=True)
                 stderr_thread = threading.Thread(target=read_stderr, args=(process.stderr, diagnostics[kind]), daemon=True)
@@ -287,11 +304,27 @@ def collect(args: argparse.Namespace) -> int:
         next_sample = started + args.interval
         sample_number = 1
         eof_streams: set[str] = set()
+        early_exit_streams: set[str] = set()
         try:
             while deadline is None or time.monotonic() < deadline:
                 now = time.monotonic()
+                for kind, process in processes.items():
+                    if process.poll() is not None and kind not in early_exit_streams:
+                        early_exit_streams.add(kind)
+                        end_reason = f"{kind}_producer_exit"
+                if early_exit_streams:
+                    break
+                if any(diagnostic.loss_markers for name, diagnostic in diagnostics.items() if name != "stats"):
+                    end_reason = "vsl_loss_marker"
+                    break
                 if now >= next_sample:
-                    if capture_stat(args, f"{sample_number:06d}", budget, diagnostics["stats"]):
+                    try:
+                        stat_captured = capture_stat(args, f"{sample_number:06d}", budget, diagnostics["stats"])
+                    except CollectionLimit as error:
+                        limit_reason = error.reason
+                        end_reason = "limit_reached"
+                        break
+                    if stat_captured:
                         counters["vsc_samples"] += 1
                     else:
                         counters["vsc_failures"] += 1
@@ -305,6 +338,8 @@ def collect(args: argparse.Namespace) -> int:
                     continue
                 if isinstance(item, tuple) and item[0] == "eof":
                     eof_streams.add(item[1])
+                    early_exit_streams.add(item[1])
+                    end_reason = f"{item[1]}_producer_eof"
                     continue
                 counters["records_observed"] += 1
                 if (counters["records_observed"] - 1) % args.event_sample_rate:
@@ -314,6 +349,7 @@ def collect(args: argparse.Namespace) -> int:
                     counters["limit_dropped"] += 1
                     limit_reason = "max_events"
                     if args.limit_action == "stop":
+                        end_reason = "limit_reached"
                         break
                     continue
                 try:
@@ -322,21 +358,26 @@ def collect(args: argparse.Namespace) -> int:
                     counters["limit_dropped"] += 1
                     limit_reason = error.reason
                     if args.limit_action == "stop" or error.reason == "min_free_bytes":
+                        end_reason = "limit_reached"
                         break
                     continue
                 counters["records_written"] += 1
         except KeyboardInterrupt:
             interrupted = True
+            end_reason = "interrupted"
         finally:
-            for process in processes:
+            process_status: dict[str, dict[str, Any]] = {}
+            for kind, process in processes.items():
+                process_status[kind] = {"running_at_shutdown": process.poll() is None}
                 stop_process(process)
             for thread in threads:
                 thread.join(timeout=2)
-            for process in processes:
+            for kind, process in processes.items():
                 if process.stdout is not None:
                     process.stdout.close()
                 if process.stderr is not None:
                     process.stderr.close()
+                process_status[kind].update({"exit_code": process.returncode, "ended_early": kind in early_exit_streams, "restarts": 0})
             while not records.empty() and limit_reason is None:
                 item = records.get_nowait()
                 if isinstance(item, tuple):
@@ -352,28 +393,105 @@ def collect(args: argparse.Namespace) -> int:
                     break
                 counters["records_written"] += 1
             writer.close()
-            if capture_stat(args, "999999-end", budget, diagnostics["stats"]):
+            try:
+                final_stat_captured = capture_stat(args, "999999-end", budget, diagnostics["stats"])
+            except CollectionLimit as error:
+                limit_reason = limit_reason or error.reason
+                end_reason = "limit_reached"
+                final_stat_captured = False
+            if final_stat_captured:
                 counters["vsc_samples"] += 1
             else:
                 counters["vsc_failures"] += 1
             for diagnostic in diagnostics.values():
                 diagnostic.close()
 
+        quality_reasons: list[str] = []
+        if limit_reason:
+            quality_reasons.append(f"limit:{limit_reason}")
+        if interrupted:
+            quality_reasons.append("interrupted")
+        quality_reasons.extend(f"producer_ended_early:{kind}" for kind in sorted(early_exit_streams))
+        for name in ("workload_oversized", "workload_rejected", "removals_oversized", "removals_rejected", "queue_dropped", "eof_notifications_dropped", "vsc_failures"):
+            if counters[name]:
+                quality_reasons.append(f"{name}:{counters[name]}")
+        loss_markers = {name: diagnostic.loss_markers for name, diagnostic in diagnostics.items() if diagnostic.loss_markers}
+        if loss_markers:
+            quality_reasons.append("vsl_loss_marker")
+        diagnostic_bytes_dropped = {name: diagnostic.dropped for name, diagnostic in diagnostics.items()}
+        if any(diagnostic_bytes_dropped.values()):
+            quality_reasons.append("diagnostics_truncated")
+        collection_state = "complete" if not quality_reasons else "incomplete"
+        elapsed = time.monotonic() - started
+        retention_fraction = counters["records_written"] / counters["records_observed"] if counters["records_observed"] else None
+        capture_quality = {
+            "state": collection_state,
+            "usable_as_complete_capture": collection_state == "complete" and args.event_sample_rate == 1,
+            "reasons": quality_reasons,
+            "coverage": {
+                "event_coverage_kind": "all_parsed_events" if args.event_sample_rate == 1 else "systematic_sample",
+                "event_sample_rate": args.event_sample_rate,
+                "parsed_events_observed": counters["records_observed"],
+                "events_retained": counters["records_written"],
+                "events_not_retained_by_sampling": counters["sampled_out"],
+                "events_dropped": counters["limit_dropped"] + counters["queue_dropped"],
+                "retention_fraction_of_parsed": retention_fraction,
+                "unobserved_after_stop": "unknown" if collection_state == "incomplete" else 0,
+                "vsc_samples": counters["vsc_samples"],
+                "vsc_failures": counters["vsc_failures"],
+            },
+        }
         status = {
-            "schema_version": 1,
-            "elapsed_seconds": time.monotonic() - started,
+            "schema_version": 2,
+            "state": collection_state,
+            "end_reason": end_reason,
+            "elapsed_seconds": elapsed,
             "limit_reason": limit_reason,
             "interrupted": interrupted,
             "counters": counters,
-            "diagnostic_bytes_dropped": {name: diagnostic.dropped for name, diagnostic in diagnostics.items()},
-            "unobserved_after_stop": "unknown" if limit_reason and args.limit_action == "stop" else 0,
+            "coverage": capture_quality["coverage"],
+            "unobserved_after_stop": capture_quality["coverage"]["unobserved_after_stop"],
+            "quality_reasons": quality_reasons,
+            "producers": process_status,
+            "vsl_loss_markers": loss_markers,
+            "diagnostic_bytes_dropped": diagnostic_bytes_dropped,
+            "window": {"planned_duration_seconds": args.duration, "elapsed_seconds": elapsed, "truncated": collection_state != "complete"},
         }
         write_atomic(output / "capture-status.json", (json.dumps(status, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
-        make_summary(output, args.node_id, budget)
-        if interrupted:
-            return 130
-        return 3 if limit_reason and args.limit_action == "stop" else 0
-    except Exception:
+        make_summary(output, args.node_id, budget, capture_quality)
+        if collection_state != "complete":
+            warning = "INCOMPLETE COLLECTION\n\nsummary.json is marked incomplete. Inspect capture-status.json before using its metrics.\n"
+            write_atomic(output / "COLLECTION_INCOMPLETE.txt", warning.encode(), budget, final=True)
+        return_code = 130 if interrupted else (3 if collection_state != "complete" else 0)
+        manifest.update({
+            "state": collection_state,
+            "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "elapsed_seconds": elapsed,
+            "end_reason": end_reason,
+            "exit_status": return_code,
+            "quality_reasons": quality_reasons,
+        })
+        write_atomic(output / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
+        return return_code
+    except Exception as error:
+        for process in processes.values():
+            stop_process(process)
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
+        for diagnostic in diagnostics.values():
+            try:
+                diagnostic.close()
+            except OSError:
+                pass
+        if manifest is not None and budget is not None:
+            manifest.update({"state": "failed", "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "failure": type(error).__name__})
+            try:
+                write_atomic(output / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), budget, final=True)
+            except (OSError, CollectionLimit):
+                pass
         if output.exists():
             try:
                 (output / "COLLECTION_FAILED.txt").write_text("Collection failed; inspect diagnostics and rerun.\n", encoding="utf-8")

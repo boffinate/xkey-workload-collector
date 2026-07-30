@@ -56,8 +56,14 @@ class CollectorTests(unittest.TestCase):
                     records.extend(json.loads(line) for line in stream)
             self.assertEqual({record["event"] for record in records}, {"insert", "remove"})
             status = json.loads((output / "capture-status.json").read_text())
+            self.assertEqual(status["state"], "complete")
             self.assertEqual(status["counters"]["records_written"], 3)
             self.assertTrue((output / "summary.json").is_file())
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertTrue(summary["capture_quality"]["usable_as_complete_capture"])
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["state"], "complete")
+            self.assertFalse((output / "COLLECTION_INCOMPLETE.txt").exists())
 
     def test_event_limit_stops_collection_and_records_unknown_tail(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -68,6 +74,47 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(status["limit_reason"], "max_events")
             self.assertEqual(status["unobserved_after_stop"], "unknown")
             self.assertEqual(status["counters"]["records_written"], 1)
+
+    def test_early_producer_exit_marks_every_artifact_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = self.arguments(root, duration=5)
+            Path(args.ncsa_command).write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+            result = collector.collect(args)
+            self.assertEqual(result, 3)
+            output = root / "collection"
+            status = json.loads((output / "capture-status.json").read_text())
+            self.assertEqual(status["state"], "incomplete")
+            self.assertIn("workload", status["producers"])
+            self.assertTrue(status["producers"]["workload"]["ended_early"])
+            self.assertTrue((output / "COLLECTION_INCOMPLETE.txt").is_file())
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertFalse(summary["capture_quality"]["usable_as_complete_capture"])
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["state"], "incomplete")
+
+    def test_vsl_loss_marker_stops_and_marks_capture_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = self.arguments(root, duration=5)
+            Path(args.ncsa_command).write_text("#!/bin/sh\nprintf '%s\\n' 'Log overrun' >&2\nexec sleep 10\n", encoding="utf-8")
+            result = collector.collect(args)
+            self.assertEqual(result, 3)
+            status = json.loads((root / "collection" / "capture-status.json").read_text())
+            self.assertEqual(status["end_reason"], "vsl_loss_marker")
+            self.assertGreater(status["vsl_loss_markers"]["workload"], 0)
+
+    def test_initial_stat_failure_finalises_manifest_as_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = self.arguments(root)
+            Path(args.stat_command).write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "initial stat snapshot failed"):
+                collector.collect(args)
+            output = root / "collection"
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["state"], "failed")
+            self.assertTrue((output / "COLLECTION_FAILED.txt").is_file())
 
     def test_existing_or_symlink_output_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

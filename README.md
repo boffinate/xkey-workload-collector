@@ -47,6 +47,8 @@ The event trace follows tagged backend responses seen while the collector is run
 
 The collector is safe to leave unattended: one supervisor owns both log readers, serialises every event through one writer, rotates gzip-compressed trace segments, and stops at configured event, output, or free-disk limits. The defaults retain at most 10 million events, account for at most 2 GiB of managed output, keep at least 1 GiB free, and rotate after 64 MiB of uncompressed trace data. A finite 24-hour duration remains the default; `--duration 0` removes only the time limit, not the resource limits.
 
+A finalised directory is not automatically a complete capture. The collector detects early `vinylncsa`/`vinyllog` exit, VSL overrun or abandonment diagnostics, parser rejection, queue loss, failed VSC snapshots, resource limits, interrupts, and truncated diagnostics. `manifest.json`, `capture-status.json`, and `summary.json` all carry the resulting state and coverage. An incomplete run also contains `COLLECTION_INCOMPLETE.txt` and exits non-zero, so automation cannot silently mistake a partial trace for complete evidence.
+
 ## Privacy
 
 I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. Before it writes a trace segment, the collector converts object IDs and tag strings to HMAC-SHA-256 identifiers. The result directory never contains URLs, raw tags, request headers, or the HMAC key.
