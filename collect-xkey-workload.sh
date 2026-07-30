@@ -17,6 +17,12 @@ Options:
   --output DIR             Result directory (default: ./xkey-workload-UTC)
   --duration SECONDS       0 means run until interrupted (default: 86400)
   --interval SECONDS       VSC sampling interval (default: 60)
+  --max-output-bytes BYTES Stop before managed output exceeds this (default: 2147483648)
+  --max-events COUNT       Maximum retained event records (default: 10000000)
+  --min-free-bytes BYTES   Stop before free disk falls below this (default: 1073741824)
+  --segment-bytes BYTES    Uncompressed bytes per gzip segment (default: 67108864)
+  --event-sample-rate N    Retain one of every N parsed events (default: 1)
+  --limit-action stop|drop Stop or drop records after reaching a cap (default: stop)
   --instance NAME          Pass -n NAME to cache tools
   --suite auto|vinyl|varnish
                             Command family (default: auto)
@@ -43,6 +49,12 @@ die() {
 output=
 duration=86400
 interval=60
+max_output_bytes=2147483648
+max_events=10000000
+min_free_bytes=1073741824
+segment_bytes=67108864
+event_sample_rate=1
+limit_action=stop
 instance=
 suite=auto
 node_id=local
@@ -55,9 +67,20 @@ print_vcl=0
 
 while [ $# -gt 0 ]; do
 	case $1 in
+		--output|--duration|--interval|--max-output-bytes|--max-events|--min-free-bytes|--segment-bytes|--event-sample-rate|--limit-action|--instance|--suite|--node-id|--tag-header|--purge-header|--separator|--hmac-key-file)
+			[ $# -ge 2 ] || die "$1 requires a value"
+			;;
+	esac
+	case $1 in
 		--output) output=$2; shift 2 ;;
 		--duration) duration=$2; shift 2 ;;
 		--interval) interval=$2; shift 2 ;;
+		--max-output-bytes) max_output_bytes=$2; shift 2 ;;
+		--max-events) max_events=$2; shift 2 ;;
+		--min-free-bytes) min_free_bytes=$2; shift 2 ;;
+		--segment-bytes) segment_bytes=$2; shift 2 ;;
+		--event-sample-rate) event_sample_rate=$2; shift 2 ;;
+		--limit-action) limit_action=$2; shift 2 ;;
 		--instance) instance=$2; shift 2 ;;
 		--suite) suite=$2; shift 2 ;;
 		--node-id) node_id=$2; shift 2 ;;
@@ -74,9 +97,17 @@ done
 
 case $suite in auto|vinyl|varnish) ;; *) die "--suite must be auto, vinyl, or varnish" ;; esac
 case $separator in xkey|comma) ;; *) die "--separator must be xkey or comma" ;; esac
+case $limit_action in stop|drop) ;; *) die "--limit-action must be stop or drop" ;; esac
 case $duration in *[!0-9]*|'') die "--duration must be a non-negative integer" ;; esac
 case $interval in *[!0-9]*|'') die "--interval must be a positive integer" ;; esac
 [ "$interval" -gt 0 ] || die "--interval must be greater than zero"
+for value in "$max_output_bytes" "$max_events" "$min_free_bytes" "$segment_bytes" "$event_sample_rate"; do
+	case $value in *[!0-9]*|'') die "collection limits must be non-negative integers" ;; esac
+done
+[ "$max_output_bytes" -gt 0 ] || die "--max-output-bytes must be greater than zero"
+[ "$max_events" -gt 0 ] || die "--max-events must be greater than zero"
+[ "$segment_bytes" -gt 0 ] || die "--segment-bytes must be greater than zero"
+[ "$event_sample_rate" -gt 0 ] || die "--event-sample-rate must be greater than zero"
 
 if [ "$print_vcl" -eq 1 ]; then
 	cat <<EOF
@@ -102,7 +133,9 @@ fi
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 helper=$script_dir/xkey_workload_trace.py
+collector=$script_dir/xkey_workload_collector.py
 [ -r "$helper" ] || die "missing helper: $helper"
+[ -r "$collector" ] || die "missing supervisor: $collector"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 find_command() {
@@ -157,18 +190,6 @@ esac
 if [ -z "$output" ]; then
 	output=./xkey-workload-$(date -u +%Y%m%dT%H%M%SZ)
 fi
-[ ! -e "$output" ] || die "output path already exists: $output"
-mkdir -p "$output/samples"
-
-run_stat() {
-	if [ -n "$instance" ]; then "$stat_cmd" -n "$instance" -1 -j; else "$stat_cmd" -1 -j; fi
-}
-run_ncsa() {
-	if [ -n "$instance" ]; then "$ncsa_cmd" -n "$instance" -c -b -j -F "$1"; else "$ncsa_cmd" -c -b -j -F "$1"; fi
-}
-run_log() {
-	if [ -n "$instance" ]; then "$log_cmd" -n "$instance" -g raw -i ExpKill; else "$log_cmd" -g raw -i ExpKill; fi
-}
 
 write_hmac_key() {
 	if command -v openssl >/dev/null 2>&1; then
@@ -212,51 +233,7 @@ case $key_status in
 	supplied) echo "collect-xkey-workload: using supplied HMAC key at $hmac_key_file" >&2 ;;
 esac
 
-event_pid=
-removal_pid=
-cleanup() {
-	status=$?
-	[ -z "$event_pid" ] || kill "$event_pid" 2>/dev/null || true
-	[ -z "$removal_pid" ] || kill "$removal_pid" 2>/dev/null || true
-	[ -z "$event_pid" ] || wait "$event_pid" 2>/dev/null || true
-	[ -z "$removal_pid" ] || wait "$removal_pid" 2>/dev/null || true
-	python3 "$helper" summary --trace "$output/events.jsonl" --output "$output/summary.json" --node-id "$node_id" 2>>"$output/collector.stderr" || true
-	exit "$status"
-}
-trap cleanup 0 HUP INT TERM
-
-printf '%s\n' \
-	"XKey workload collection" \
-	"" \
-	"Suite: $suite_name" \
-	"Node ID: $node_id" \
-	"Tag header: $tag_header" \
-	"Purge header: $purge_header" \
-	"Separator: $separator" \
-	"HMAC key source: $key_status; the key itself is not included" \
-	"" \
-	"samples/*.json are complete VSC snapshots (MAIN.*, XKEY.*, storage, and VMOD counters)." \
-	"events.jsonl contains only HMACed IDs and numeric metadata; it is an observed fill/event cohort, not a complete live-cache inventory." \
-	"The HMAC secret is intentionally absent from this directory." > "$output/README.txt"
-printf '{"schema_version":1,"suite":"%s","node_id":"%s","started_at":"%s"}\n' "$suite_name" "$node_id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$output/manifest.json"
-
-run_stat > "$output/samples/000000-start.json" 2>>"$output/collector.stderr" || die "initial stat snapshot failed"
-
 if [ "$events" -eq 1 ]; then
-	format=$(printf '{"timestamp":"%%{usec}t","side":"%%{%s:side}x","vxid":"%%{%s:vxid}x","event":"%%{VCL_Log:xkey-workload}x"}' "$extended_name" "$extended_name")
-	run_ncsa "$format" 2>>"$output/collector.stderr" | python3 "$helper" events --hmac-key-file "$hmac_key_file" --output "$output/events.jsonl" --node-id "$node_id" --separator "$separator" 2>>"$output/collector.stderr" &
-	event_pid=$!
-	run_log 2>>"$output/collector.stderr" | python3 "$helper" removals --hmac-key-file "$hmac_key_file" --output "$output/events.jsonl" --node-id "$node_id" 2>>"$output/collector.stderr" &
-	removal_pid=$!
+	exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --ncsa-command "$ncsa_cmd" --log-command "$log_cmd" --events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"
 fi
-
-sample=1
-elapsed=0
-while [ "$duration" -eq 0 ] || [ "$elapsed" -lt "$duration" ]; do
-	sleep "$interval"
-	elapsed=$((elapsed + interval))
-	name=$(printf '%06d' "$sample")
-	run_stat > "$output/samples/$name.json" 2>>"$output/collector.stderr" || true
-	sample=$((sample + 1))
-done
-run_stat > "$output/samples/999999-end.json" 2>>"$output/collector.stderr" || true
+exec python3 "$collector" --output "$output" --duration "$duration" --interval "$interval" --instance "$instance" --suite "$suite_name" --extended-name "$extended_name" --node-id "$node_id" --separator "$separator" --hmac-key-file "$hmac_key_file" --stat-command "$stat_cmd" --no-events --max-output-bytes "$max_output_bytes" --max-events "$max_events" --min-free-bytes "$min_free_bytes" --segment-bytes "$segment_bytes" --event-sample-rate "$event_sample_rate" --limit-action "$limit_action"

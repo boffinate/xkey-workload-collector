@@ -22,7 +22,7 @@ flowchart LR
     VSL["VCL workload logs\nobject XID, tags, purge result"]
     Expiry["ExpKill logs\nexpiry, LRU, replacement"]
     Collector["Collector\nHMACs tags and object IDs"]
-    Trace["Shareable output\nsamples, events.jsonl, summary.json"]
+    Trace["Shareable output\ncompressed samples and trace, summary.json"]
 
     Cache --> Stats --> Collector
     Cache --> VSL --> Collector
@@ -32,7 +32,7 @@ flowchart LR
 
 ## What the script collects
 
-At the interval you choose, the collector writes a complete JSON VSC snapshot. It includes the cache's `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters. Those snapshots show live object and key counts, index-memory gauges, eviction, and counter rates over time.
+At the interval you choose, the collector writes a gzip-compressed JSON VSC snapshot. It includes the cache's `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters. Those snapshots show live object and key counts, index-memory gauges, eviction, and counter rates over time.
 
 If you add the small VCL snippet shown by `--print-vcl`, the collector also records cache fills, hard and soft purge requests with their reported match counts, and `ExpKill` removals where it can identify the object. It writes these results to `summary.json`:
 
@@ -45,9 +45,13 @@ If you add the small VCL snippet shown by `--print-vcl`, the collector also reco
 
 The event trace follows tagged backend responses seen while the collector is running. It's not a complete cache inventory as `xkey` can't list the object-to-tag links that existed before collection started.
 
+The collector is safe to leave unattended: one supervisor owns both log readers, serialises every event through one writer, rotates gzip-compressed trace segments, and stops at configured event, output, or free-disk limits. The defaults retain at most 10 million events, account for at most 2 GiB of managed output, keep at least 1 GiB free, and rotate after 64 MiB of uncompressed trace data. A finite 24-hour duration remains the default; `--duration 0` removes only the time limit, not the resource limits.
+
 ## Privacy
 
-I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. Before it writes `events.jsonl`, the collector converts object IDs and tag strings to HMAC-SHA-256 identifiers. The result directory never contains URLs, raw tags, request headers, or the HMAC key.
+I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. Before it writes a trace segment, the collector converts object IDs and tag strings to HMAC-SHA-256 identifiers. The result directory never contains URLs, raw tags, request headers, or the HMAC key.
+
+The collector refuses to reuse an existing output path, creates the result directory with mode `0700`, and creates its files with mode `0600`. This prevents accidental overwrite and limits access to the collecting account.
 
 Unless you pass `--hmac-key-file`, the collector creates and reuses a protected key at `$XDG_STATE_HOME/xkey-workload-collector/hmac.key`, or `$HOME/.local/state/xkey-workload-collector/hmac.key` when `XDG_STATE_HOME` is unset. This makes repeated runs from the same account comparable. Keep that key, or any key supplied with `--hmac-key-file`, private. Please give the VSC snapshots a final sanity check before sharing: counter names can include instance, backend, or VMOD labels chosen by the operator.
 

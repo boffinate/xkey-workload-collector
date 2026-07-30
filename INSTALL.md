@@ -7,13 +7,13 @@ Run the collector on a host that can read the target cache instance's shared mem
 - Vinyl Cache: `vinylstat`, `vinylncsa`, and `vinyllog`; or Varnish Cache: `varnishstat`, `varnishncsa`, and `varnishlog`;
 - POSIX `sh`;
 - Python 3 with its standard library;
-- `openssl` or `/dev/urandom` when the collector generates a temporary HMAC key.
+- `openssl` or `/dev/urandom` when the collector generates its persistent local HMAC key.
 
 Copy the whole directory to the cache host. Keep the collector and its Python helper executable:
 
 ```sh
 scp -r xkey-workload-collector cache-host:/opt/
-ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workload.sh xkey_workload_trace.py'
+ssh cache-host 'cd /opt/xkey-workload-collector && chmod +x collect-xkey-workload.sh xkey_workload_collector.py xkey_workload_trace.py'
 ```
 
 You don't need to install any Python packages, restart the daemon, or replace the cache module.
@@ -113,6 +113,12 @@ If both tool families are installed, choose one with `--suite vinyl` or `--suite
 | `--output DIR` | Writes the result directory to `DIR` instead of creating `./xkey-workload-UTC`. | You need a known destination, such as a mounted collection volume. |
 | `--duration SECONDS` | Sets how long the collector runs; the default is 86,400 seconds (24 hours). `0` runs until interrupted. | You want a week (`604800`), a defined event window, or a manually stopped run. |
 | `--interval SECONDS` | Sets the VSC snapshot interval; the default is 60 seconds. | You need finer-grained counter changes or want fewer snapshots for a very long run. |
+| `--max-output-bytes BYTES` | Caps accounted output at 2 GiB by default. Trace records count at their uncompressed size, so compression cannot hide growth. | You need a smaller safety envelope for an unattended run. |
+| `--max-events COUNT` | Retains at most 10 million parsed events by default. | You know the host has an unusually high event rate. |
+| `--min-free-bytes BYTES` | Stops collection before free space falls below 1 GiB by default. | The output filesystem needs a larger reserve. |
+| `--segment-bytes BYTES` | Rotates the compressed event trace after 64 MiB of uncompressed records by default. | You need smaller files for spooling or inspection. |
+| `--event-sample-rate N` | Retains one of every `N` parsed events. The default `1` keeps every event. | Full event volume is too costly and a systematic sample is sufficient. |
+| `--limit-action stop\|drop` | `stop` ends the run with exit status 3 when a record or output cap is reached. `drop` keeps VSC sampling while reporting dropped events; low free space always stops writes. | You prefer continued counter sampling after the trace reaches its cap. |
 | `--instance NAME` | Passes `-n NAME` to the cache tools. | The cache daemon was started with a non-default `-n NAME` instance or the host runs several instances. |
 | `--suite` | Selects the command family: `auto`, `vinyl`, or `varnish`. `auto` prefers Vinyl when both are installed. | Both tool families are installed and you need to select the target explicitly. |
 | `--node-id ID` | Adds an opaque node label to each event; the default is `local`. | You will combine results from several cache nodes. |
@@ -128,12 +134,17 @@ If both tool families are installed, choose one with `--suite vinyl` or `--suite
 
 The most useful workload collections cover a normal 24-hour period, a full week, and a known peak, import, or deployment window.
 
+The collector refuses an existing or symbolic-link output path. It creates the output directory with mode `0700` and files with mode `0600`.
+
 The output directory contains:
 
-- `samples/*.json`: VSC snapshots, including `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters;
-- `events.jsonl`: HMAC-only insert, purge, and identifiable removal events;
+- `samples/*.json.gz`: gzip-compressed VSC snapshots, including `MAIN.*`, `XKEY.*`, storage, and installed VMOD counters;
+- `trace/events-*.jsonl.gz`: rotated, gzip-compressed, HMAC-only insert, purge, and identifiable removal events, written by one serial writer;
 - `summary.json`: the derived distributions and caveats;
 - `manifest.json` and `README.txt`: collection metadata;
-- `collector.stderr`: tool diagnostics.
+- `capture-status.json`: resource-limit counters and the stop reason, if any;
+- `diagnostics/*.stderr`: bounded tool diagnostics.
+
+Reaching a cap with the default `--limit-action stop` returns exit status 3 after finalising the trace, status, and summary. With `--limit-action drop`, the status records discarded events and the run continues to its duration unless the free-space floor is reached.
 
 Check the directory before sharing, especially the VSC counter names, for any identifying data.

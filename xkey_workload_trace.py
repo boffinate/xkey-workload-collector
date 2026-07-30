@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -45,65 +46,90 @@ def scalar(value: str) -> float | None:
     return float(found.group(0)) if found else None
 
 
+def parse_event_source(raw: str, key: bytes, node_id: str, separator: str) -> dict[str, Any] | None:
+    try:
+        source = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    payload = str(source.get("event", ""))
+    event, _, body = payload.partition(" ")
+    common = {
+        "at": source.get("timestamp") or str(time.time()),
+        "node_id": node_id,
+        "side": source.get("side", "-"),
+        "vsl_vxid": str(source.get("vxid", "-")),
+    }
+    if event == "insert":
+        fields = body.split(" ", 5)
+        if len(fields) != 6:
+            return None
+        xid, ttl, grace, keep, object_bytes, tag_header = fields
+        input_tags = split_tags(tag_header, separator)
+        if not input_tags:
+            return None
+        unique_tags = list(dict.fromkeys(input_tags))
+        tag_ids = [opaque(key, "tag", tag) for tag in unique_tags]
+        return {
+            **common,
+            "event": "insert",
+            "object_id_hmac": opaque(key, "object", xid),
+            "object_bytes": scalar(object_bytes),
+            "ttl_seconds": scalar(ttl),
+            "grace_seconds": scalar(grace),
+            "keep_seconds": scalar(keep),
+            "key_id_hmac": tag_ids,
+            "key_lengths_bytes": [len(tag.encode("utf-8", "surrogatepass")) for tag in unique_tags],
+            "key_count_input": len(input_tags),
+            "key_count_unique": len(unique_tags),
+            "set_id_hmac": opaque(key, "set", "\0".join(sorted(tag_ids))),
+        }
+    if event == "purge":
+        fields = body.split(" ", 3)
+        if len(fields) != 4:
+            return None
+        xid, mode, matched, tag_header = fields
+        input_tags = split_tags(tag_header, separator)
+        unique_tags = list(dict.fromkeys(input_tags))
+        return {
+            **common,
+            "event": "purge",
+            "purge_id_hmac": opaque(key, "purge", xid),
+            "mode": mode if mode in {"hard", "soft"} else "unknown",
+            "matched_objects": scalar(matched),
+            "key_id_hmac": [opaque(key, "tag", tag) for tag in unique_tags],
+            "key_lengths_bytes": [len(tag.encode("utf-8", "surrogatepass")) for tag in unique_tags],
+            "key_count_input": len(input_tags),
+            "key_count_unique": len(unique_tags),
+        }
+    return None
+
+
+def parse_removal_source(line: str, key: bytes, node_id: str) -> dict[str, Any] | None:
+    patterns = (
+        (r"EXP_Removed x=(\d+)", "removed"),
+        (r"EXP_Expired x=(\d+)", "expiry"),
+        (r"LRU xid=(\d+)", "lru"),
+        (r"VBF_Superseded x=(\d+)", "replacement"),
+    )
+    for expression, reason in patterns:
+        found = re.search(expression, line)
+        if found:
+            return {
+                "at": str(time.time()),
+                "event": "remove",
+                "node_id": node_id,
+                "object_id_hmac": opaque(key, "object", found.group(1)),
+                "reason": reason,
+            }
+    return None
+
+
 def event_trace(args: argparse.Namespace) -> int:
     key = load_key(args.hmac_key_file)
     output = Path(args.output)
     for raw in sys.stdin:
-        try:
-            source = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        payload = str(source.get("event", ""))
-        event, _, body = payload.partition(" ")
-        common = {
-            "at": source.get("timestamp") or str(time.time()),
-            "node_id": args.node_id,
-            "side": source.get("side", "-"),
-            "vsl_vxid": str(source.get("vxid", "-")),
-        }
-        if event == "insert":
-            fields = body.split(" ", 5)
-            if len(fields) != 6:
-                continue
-            xid, ttl, grace, keep, object_bytes, tag_header = fields
-            input_tags = split_tags(tag_header, args.separator)
-            if not input_tags:
-                continue
-            unique_tags = list(dict.fromkeys(input_tags))
-            tag_ids = [opaque(key, "tag", tag) for tag in unique_tags]
-            record = {
-                **common,
-                "event": "insert",
-                "object_id_hmac": opaque(key, "object", xid),
-                "object_bytes": scalar(object_bytes),
-                "ttl_seconds": scalar(ttl),
-                "grace_seconds": scalar(grace),
-                "keep_seconds": scalar(keep),
-                "key_id_hmac": tag_ids,
-                "key_lengths_bytes": [len(tag.encode("utf-8", "surrogatepass")) for tag in unique_tags],
-                "key_count_input": len(input_tags),
-                "key_count_unique": len(unique_tags),
-                "set_id_hmac": opaque(key, "set", "\0".join(sorted(tag_ids))),
-            }
-        elif event == "purge":
-            fields = body.split(" ", 3)
-            if len(fields) != 4:
-                continue
-            xid, mode, matched, tag_header = fields
-            input_tags = split_tags(tag_header, args.separator)
-            unique_tags = list(dict.fromkeys(input_tags))
-            record = {
-                **common,
-                "event": "purge",
-                "purge_id_hmac": opaque(key, "purge", xid),
-                "mode": mode if mode in {"hard", "soft"} else "unknown",
-                "matched_objects": scalar(matched),
-                "key_id_hmac": [opaque(key, "tag", tag) for tag in unique_tags],
-                "key_lengths_bytes": [len(tag.encode("utf-8", "surrogatepass")) for tag in unique_tags],
-                "key_count_input": len(input_tags),
-                "key_count_unique": len(unique_tags),
-            }
-        else:
+        record = parse_event_source(raw, key, args.node_id, args.separator)
+        if record is None:
             continue
         append_record(output, record)
     return 0
@@ -112,24 +138,10 @@ def event_trace(args: argparse.Namespace) -> int:
 def remove_trace(args: argparse.Namespace) -> int:
     key = load_key(args.hmac_key_file)
     output = Path(args.output)
-    patterns = (
-        (r"EXP_Removed x=(\d+)", "removed"),
-        (r"EXP_Expired x=(\d+)", "expiry"),
-        (r"LRU xid=(\d+)", "lru"),
-        (r"VBF_Superseded x=(\d+)", "replacement"),
-    )
     for line in sys.stdin:
-        for expression, reason in patterns:
-            found = re.search(expression, line)
-            if found:
-                append_record(output, {
-                    "at": str(time.time()),
-                    "event": "remove",
-                    "node_id": args.node_id,
-                    "object_id_hmac": opaque(key, "object", found.group(1)),
-                    "reason": reason,
-                })
-                break
+        record = parse_removal_source(line, key, args.node_id)
+        if record is not None:
+            append_record(output, record)
     return 0
 
 
@@ -182,8 +194,15 @@ def summary(args: argparse.Namespace) -> int:
     duplicate_tokens = 0
 
     trace = Path(args.trace)
-    lines = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
-    for raw in lines:
+    paths = sorted(trace.glob("events-*.jsonl.gz")) if trace.is_dir() else [trace]
+    def trace_lines() -> Iterable[str]:
+        for path in paths:
+            if not path.exists():
+                continue
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", encoding="utf-8") as stream:
+                yield from stream
+    for raw in trace_lines():
         try:
             record = json.loads(raw)
         except json.JSONDecodeError:
@@ -297,6 +316,5 @@ if __name__ == "__main__":
     except (OSError, ValueError) as error:
         print("xkey_workload_trace: " + str(error), file=sys.stderr)
         raise SystemExit(2)
-
 
 
