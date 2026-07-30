@@ -163,6 +163,15 @@ def distribution(values: Iterable[float]) -> dict[str, float | int | None]:
     }
 
 
+def derived_metric(value: Any, scope: str, included_records: int, *limitations: str) -> dict[str, Any]:
+    return {
+        "value": value,
+        "coverage": {"scope": scope, "included_records": included_records, "population_fraction": None},
+        "confidence": {"classification": "exact_for_included_records", "statistical_confidence_interval": None},
+        "error": {"known_numeric_error_bound_for_included_records": 0, "population_error_bound": None, "limitations": list(limitations)},
+    }
+
+
 def seconds(value: Any) -> float | None:
     try:
         stamp = float(value)
@@ -213,6 +222,8 @@ def summary(args: argparse.Namespace) -> int:
     purge_to_next_insert: list[float] = []
     purge_tag_occurrences_with_time = 0
     purges_superseded_before_regeneration = 0
+    removals_of_captured_inserts = 0
+    unmatched_removals = 0
 
     trace = Path(args.trace)
     paths = sorted(trace.glob("events-*.jsonl.gz")) if trace.is_dir() else [trace]
@@ -267,8 +278,13 @@ def summary(args: argparse.Namespace) -> int:
             object_id = record.get("object_id_hmac")
             removals[str(record.get("reason", "unknown"))] += 1
             removal_time = seconds(record.get("at"))
-            if object_id in inserted_at and removal_time is not None:
-                lifetimes.append(removal_time - inserted_at[object_id])
+            insertion_time = inserted_at.pop(object_id, None)
+            if object_id in objects:
+                removals_of_captured_inserts += 1
+            else:
+                unmatched_removals += 1
+            if insertion_time is not None and removal_time is not None:
+                lifetimes.append(removal_time - insertion_time)
             objects.pop(object_id, None)
         elif event == "purge":
             purge_modes[str(record.get("mode", "unknown"))] += 1
@@ -323,92 +339,126 @@ def summary(args: argparse.Namespace) -> int:
     distinct_stream_sets = len(stream_set_references)
     recurring_purge_tags = sum(1 for references in purge_tag_references.values() if references > 1)
     rotating_purge_tags = sum(1 for references in purge_tag_references.values() if references == 1)
+    insert_count = events["insert"]
+    purge_count = events["purge"]
+    removal_count = events["remove"]
+    residual_tag_counts = [record.get("key_count_unique", 0) for record in objects.values()]
+    fill_scope = "captured insert records"
+    purge_scope = "captured purge records"
+    removal_scope = "captured identifiable removal records"
+    residual_scope = "captured inserts not followed by an identifiable captured removal"
+    stream_scope = "captured insert and purge stream"
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "node_id": args.node_id,
         "scope": {
-            "description": "Observed fill/event cohort only, not a complete live-cache inventory.",
+            "description": "Captured event-stream cohorts are reported separately. No cohort is a complete live-cache inventory.",
             "limitations": [
                 "Objects present before collection are invisible.",
                 "XKey ExpKill rearm records can omit object XIDs, so per-object hard-purge removals are incomplete.",
-                "Use samples/*.json for full VSC counter time series.",
+                "Population coverage and population-level error are unknown even when a metric is exact for its included records.",
+                "Use samples/*.json.gz for VSC counter time series.",
             ],
         },
-        "events": dict(events),
-        "observed_live_cohort": {
-            "objects": len(objects), "unique_keys": len(fanout), "pairs": sum(fanout_values),
-            "tags_per_object": distribution(unique_counts),
-            "objects_per_tag": distribution(fanout_values),
-            "singleton_tag_count": sum(1 for value in fanout_values if value == 1),
-            "top_20_tag_fanout": [{"key_id_hmac": tag, "objects": count} for tag, count in fanout.most_common(20)],
+        "event_counts": derived_metric(dict(events), "all parsed trace records", sum(events.values()), "Counts exclude events not emitted, sampled out, dropped, or outside the collection window."),
+        "captured_fill_stream": {
+            "description": "All captured insert observations, including objects later removed.",
+            "metrics": {
+                "fills": derived_metric(insert_count, fill_scope, insert_count),
+                "tag_lengths_bytes": derived_metric(distribution(lengths), fill_scope, len(lengths), "Tag lengths are included only when present in the event record."),
+                "tags_per_fill_before_dedupe": derived_metric(distribution(input_counts), fill_scope, len(input_counts)),
+                "tags_per_fill_after_dedupe": derived_metric(distribution(unique_counts), fill_scope, len(unique_counts)),
+                "duplicate_tag_tokens": derived_metric(duplicate_tokens, fill_scope, insert_count),
+                "object_bytes": derived_metric(distribution(object_bytes), fill_scope, len(object_bytes), "Object size is included only when the logged value is numeric."),
+                "ttl_seconds": derived_metric(distribution(ttl), fill_scope, len(ttl), "TTL is included only when the logged value is numeric."),
+                "grace_seconds": derived_metric(distribution(grace), fill_scope, len(grace), "Grace is included only when the logged value is numeric."),
+                "keep_seconds": derived_metric(distribution(keep), fill_scope, len(keep), "Keep is included only when the logged value is numeric."),
+            },
         },
-        "set_reuse": {
-            "distinct_sets": len(sets),
-            "objects_with_shared_set": sum(count for count in set_refs.values() if count > 1),
-            "pairs_if_sets_interned": sum(len(keys) for keys in sets.values()),
+        "observed_removals": {
+            "description": "Identifiable removal records captured during the window; some cache removals cannot be linked to an object ID.",
+            "metrics": {
+                "removals": derived_metric(removal_count, removal_scope, removal_count, "Hard-purge rearm records may not identify every removed object."),
+                "by_reason": derived_metric(dict(removals), removal_scope, removal_count, "Hard-purge rearm records may not identify every removed object."),
+                "matched_to_captured_insert": derived_metric(removals_of_captured_inserts, removal_scope, removal_count, "Objects inserted before the collection window cannot be matched."),
+                "not_matched_to_captured_insert": derived_metric(unmatched_removals, removal_scope, removal_count),
+                "insert_to_removal_seconds": derived_metric(distribution(lifetimes), "removals matched to a captured insert", len(lifetimes), "This is a left-truncated observable edge lifetime, not the cache lifetime distribution."),
+            },
+        },
+        "unremoved_captured_inserts_at_end": {
+            "description": "Latest captured inserts without a later identifiable captured removal. This is not a live-cache inventory.",
+            "metrics": {
+                "objects": derived_metric(len(objects), residual_scope, len(objects), "Objects present before capture are absent and unidentified removals may remain."),
+                "unique_tags": derived_metric(len(fanout), residual_scope, len(objects), "Objects present before capture are absent and unidentified removals may remain."),
+                "object_tag_pairs": derived_metric(sum(fanout_values), residual_scope, len(objects), "Objects present before capture are absent and unidentified removals may remain."),
+                "tags_per_object": derived_metric(distribution(residual_tag_counts), residual_scope, len(residual_tag_counts)),
+                "objects_per_tag": derived_metric(distribution(fanout_values), residual_scope, len(fanout_values)),
+                "singleton_tag_count": derived_metric(sum(1 for value in fanout_values if value == 1), residual_scope, len(fanout_values)),
+                "top_20_tag_fanout": derived_metric([{"key_id_hmac": tag, "objects": count} for tag, count in fanout.most_common(20)], residual_scope, len(fanout_values)),
+                "distinct_exact_tag_sets": derived_metric(len(sets), residual_scope, len(objects)),
+                "objects_with_shared_exact_set": derived_metric(sum(count for count in set_refs.values() if count > 1), residual_scope, len(objects)),
+                "set_tag_pairs_if_exact_sets_shared": derived_metric(sum(len(keys) for keys in sets.values()), residual_scope, len(sets)),
+            },
+        },
+        "true_live_inventory": {
+            "availability": "unavailable",
+            "reason": "The external log stream cannot enumerate objects and object↔tag edges that existed before collection, and not every removal is identifiable.",
         },
         "interning_measurements": {
             "scope": "Captured insert and purge stream; these are observed reference economics, not simultaneous live-cache memory.",
-            "tag_length_by_observed_reuse": sorted(length_reuse.values(), key=lambda entry: int(entry["tag_length_bucket_bytes"].split("-")[0].rstrip("+"))),
-            "set_size_by_exact_set_reuse": sorted(set_size_reuse.values(), key=lambda entry: entry["tags_per_set"]),
+            "tag_length_by_observed_reuse": derived_metric(sorted(length_reuse.values(), key=lambda entry: int(entry["tag_length_bucket_bytes"].split("-")[0].rstrip("+"))), fill_scope, distinct_stream_tags),
+            "set_size_by_exact_set_reuse": derived_metric(sorted(set_size_reuse.values(), key=lambda entry: entry["tags_per_set"]), fill_scope, distinct_stream_sets),
             "tag_string_bytes": {
-                "across_object_tag_references": referenced_tag_bytes,
-                "across_distinct_observed_tags": distinct_tag_bytes,
-                "difference_if_distinct_tags_shared": referenced_tag_bytes - distinct_tag_bytes,
-                "reference_to_distinct_ratio": referenced_tag_bytes / distinct_tag_bytes if distinct_tag_bytes else None,
+                "across_object_tag_references": derived_metric(referenced_tag_bytes, fill_scope, object_tag_pairs, "Counts string payload bytes only, not allocator or index overhead."),
+                "across_distinct_observed_tags": derived_metric(distinct_tag_bytes, fill_scope, distinct_stream_tags, "Counts string payload bytes only, not allocator or index overhead."),
+                "difference_if_distinct_tags_shared": derived_metric(referenced_tag_bytes - distinct_tag_bytes, fill_scope, object_tag_pairs, "This captured-stream comparison is not a simultaneous live-memory saving."),
+                "reference_to_distinct_ratio": derived_metric(referenced_tag_bytes / distinct_tag_bytes if distinct_tag_bytes else None, fill_scope, object_tag_pairs, "This captured-stream ratio is not a simultaneous live-memory ratio."),
             },
             "object_tag_edges": {
-                "object_tag_pairs_across_inserts": object_tag_pairs,
-                "distinct_set_tag_pairs": distinct_set_tag_pairs,
-                "difference_if_exact_sets_shared": object_tag_pairs - distinct_set_tag_pairs,
-                "reference_to_distinct_set_edge_ratio": object_tag_pairs / distinct_set_tag_pairs if distinct_set_tag_pairs else None,
+                "object_tag_pairs_across_inserts": derived_metric(object_tag_pairs, fill_scope, insert_count),
+                "distinct_set_tag_pairs": derived_metric(distinct_set_tag_pairs, fill_scope, distinct_stream_sets),
+                "difference_if_exact_sets_shared": derived_metric(object_tag_pairs - distinct_set_tag_pairs, fill_scope, insert_count, "This captured-stream comparison is not a simultaneous live-memory saving."),
+                "reference_to_distinct_set_edge_ratio": derived_metric(object_tag_pairs / distinct_set_tag_pairs if distinct_set_tag_pairs else None, fill_scope, insert_count, "This captured-stream ratio is not a simultaneous live-memory ratio."),
             },
             "churn": {
                 "tags": {
-                    "new_distinct_observations": new_tag_observations,
-                    "returning_references": returning_tag_references,
-                    "new_fraction_of_references": new_tag_observations / object_tag_pairs if object_tag_pairs else None,
-                    "singleton_distinct_tags": sum(1 for references in stream_tag_references.values() if references == 1),
-                    "singleton_fraction_of_distinct_tags": sum(1 for references in stream_tag_references.values() if references == 1) / distinct_stream_tags if distinct_stream_tags else None,
+                    "new_distinct_observations": derived_metric(new_tag_observations, fill_scope, object_tag_pairs),
+                    "returning_references": derived_metric(returning_tag_references, fill_scope, object_tag_pairs),
+                    "new_fraction_of_references": derived_metric(new_tag_observations / object_tag_pairs if object_tag_pairs else None, fill_scope, object_tag_pairs),
+                    "singleton_distinct_tags": derived_metric(sum(1 for references in stream_tag_references.values() if references == 1), fill_scope, distinct_stream_tags),
+                    "singleton_fraction_of_distinct_tags": derived_metric(sum(1 for references in stream_tag_references.values() if references == 1) / distinct_stream_tags if distinct_stream_tags else None, fill_scope, distinct_stream_tags),
                 },
                 "sets": {
-                    "new_distinct_observations": new_set_observations,
-                    "returning_references": returning_set_references,
-                    "new_fraction_of_references": new_set_observations / sum(stream_set_references.values()) if stream_set_references else None,
-                    "singleton_distinct_sets": sum(1 for references in stream_set_references.values() if references == 1),
-                    "singleton_fraction_of_distinct_sets": sum(1 for references in stream_set_references.values() if references == 1) / distinct_stream_sets if distinct_stream_sets else None,
+                    "new_distinct_observations": derived_metric(new_set_observations, fill_scope, sum(stream_set_references.values())),
+                    "returning_references": derived_metric(returning_set_references, fill_scope, sum(stream_set_references.values())),
+                    "new_fraction_of_references": derived_metric(new_set_observations / sum(stream_set_references.values()) if stream_set_references else None, fill_scope, sum(stream_set_references.values())),
+                    "singleton_distinct_sets": derived_metric(sum(1 for references in stream_set_references.values() if references == 1), fill_scope, distinct_stream_sets),
+                    "singleton_fraction_of_distinct_sets": derived_metric(sum(1 for references in stream_set_references.values() if references == 1) / distinct_stream_sets if distinct_stream_sets else None, fill_scope, distinct_stream_sets),
                 },
             },
             "purge_tag_rotation": {
-                "distinct_purge_tags": len(purge_tag_references),
-                "recurring_distinct_tags": recurring_purge_tags,
-                "rotating_single_use_distinct_tags": rotating_purge_tags,
-                "recurring_tag_references": sum(references for references in purge_tag_references.values() if references > 1),
-                "single_use_tag_references": rotating_purge_tags,
+                "distinct_purge_tags": derived_metric(len(purge_tag_references), purge_scope, purge_count),
+                "recurring_distinct_tags": derived_metric(recurring_purge_tags, purge_scope, len(purge_tag_references)),
+                "rotating_single_use_distinct_tags": derived_metric(rotating_purge_tags, purge_scope, len(purge_tag_references)),
+                "recurring_tag_references": derived_metric(sum(references for references in purge_tag_references.values() if references > 1), purge_scope, sum(purge_tag_references.values())),
+                "single_use_tag_references": derived_metric(rotating_purge_tags, purge_scope, sum(purge_tag_references.values())),
             },
             "purge_to_next_insert_seconds": {
-                "eligible_purge_tag_occurrences": purge_tag_occurrences_with_time,
-                "observed_next_inserts": len(purge_to_next_insert),
-                "superseded_by_later_purge": purges_superseded_before_regeneration,
-                "pending_without_later_insert_at_end": len(pending_purge),
-                "distribution": distribution(purge_to_next_insert),
+                "eligible_purge_tag_occurrences": derived_metric(purge_tag_occurrences_with_time, stream_scope, sum(purge_tag_references.values()), "Requires a usable timestamp on the purge record."),
+                "observed_next_inserts": derived_metric(len(purge_to_next_insert), stream_scope, purge_tag_occurrences_with_time, "Only the first later captured insert for a tag is paired."),
+                "superseded_by_later_purge": derived_metric(purges_superseded_before_regeneration, stream_scope, purge_tag_occurrences_with_time),
+                "pending_without_later_insert_at_end": derived_metric(len(pending_purge), stream_scope, purge_tag_occurrences_with_time),
+                "distribution": derived_metric(distribution(purge_to_next_insert), stream_scope, len(purge_to_next_insert), "Only purge→next-insert edges wholly observed inside the capture window are included."),
             },
         },
-        "input_quality": {
-            "tag_lengths_bytes": distribution(lengths),
-            "tags_per_insert_before_dedupe": distribution(input_counts),
-            "tags_per_insert_after_dedupe": distribution(unique_counts),
-            "duplicate_tag_tokens": duplicate_tokens,
-        },
-        "object_lifetime_inputs": {
-            "object_bytes": distribution(object_bytes), "ttl_seconds": distribution(ttl),
-            "grace_seconds": distribution(grace), "keep_seconds": distribution(keep),
-        },
         "purges": {
-            "by_mode": dict(purge_modes), "keys_per_request": distribution(purge_counts),
-            "matched_objects": distribution(matched),
+            "metrics": {
+                "requests": derived_metric(purge_count, purge_scope, purge_count),
+                "by_mode": derived_metric(dict(purge_modes), purge_scope, purge_count),
+                "tags_per_request": derived_metric(distribution(purge_counts), purge_scope, len(purge_counts)),
+                "reported_matched_objects": derived_metric(distribution(matched), purge_scope, len(matched), "Only module modes that report a numeric match count contribute values."),
+            },
         },
-        "removals": {"by_reason": dict(removals), "observed_edge_lifetime_seconds": distribution(lifetimes)},
     }
     Path(args.output).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0
@@ -440,4 +490,3 @@ if __name__ == "__main__":
     except (OSError, ValueError) as error:
         print("xkey_workload_trace: " + str(error), file=sys.stderr)
         raise SystemExit(2)
-
