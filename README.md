@@ -1,70 +1,98 @@
 # XKey and Cachetag workload collector
 
-I'm building [an efficient replacement for Vinyl Cache/Varnish Cache's `xkey` VMOD](https://github.com/boffinate/libvmod-cachetag).
+I'm building [Cachetag, a more memory-efficient replacement for Vinyl Cache and Varnish Cache's `xkey` VMOD](https://github.com/boffinate/libvmod-cachetag). In benchmarks so far, it uses up to 80% less memory than XKey.
 
-At the moment it's using up to 80% less memory than `xkey`. I've got ideas to make it even more efficient, but to choose the right ones I need to know the shape of real-world workloads like:
+The next improvements need something benchmarks can't provide: the shape of real production workloads. I need to know how many tags objects carry, how widely each tag is shared, how often sites issue broad purges, and how much memory the live index uses. Information from your cache lets me optimize design choices against your real traffic, instead of guessing from synthetic data.
 
-- how many tags objects carry
-- how many objects a tag reaches
-- how often broad purges occur
-- and how the live index uses memory.
+If you run XKey or Cachetag, please consider collecting:
 
-This collector is built to capture that information, and also captures expiry, eviction, input problems, and the mix of hard and soft purges. That lets me test optimizations against real workload shapes instead of guessing from synthetic benchmarks.
+- a normal 24-hour period;
+- a full week;
+- a known peak, import, or deployment window.
 
-This collector is standalone and works with both command families: Vinyl Cache's `vinylstat`, `vinylncsa`, and `vinyllog`, and Varnish Cache's `varnishstat`, `varnishncsa`, and `varnishlog`. It also has explicit `--vmod xkey` and `--vmod cachetag` semantics.
+Each view answers a different question, and all three are especially useful.
 
-The most useful workload collections you can provide are: a normal 24-hour period, a full week, and a known peak, import, or deployment window.
+This collector is standalone. It works with Vinyl Cache's `vinylstat`, `vinylncsa`, and `vinyllog`, and with Varnish Cache's `varnishstat`, `varnishncsa`, and `varnishlog`. Use `--vmod xkey` for an existing XKey installation or `--vmod cachetag` for [Cachetag](https://github.com/boffinate/libvmod-cachetag). XKey is the default.
 
 ```mermaid
 flowchart LR
     Cache["Varnish Cache or Vinyl Cache"]
-    Stats["Allowlisted VSC counters\nnormalized, labels removed"]
-    VSL["VCL workload logs\nobject XID, tags, purge result"]
-    Expiry["ExpKill logs\nexpiry, LRU, replacement"]
-    Collector["Collector\naggregates with a per-run key"]
-    Trace["Shareable output\naggregate summary and samples"]
+    Counters["Selected VSC counter snapshots\nnames normalized, labels removed"]
+    Workload["Workload events from the VCL snippet\nXKey fills or Cachetag attempts, tags, purges"]
+    Removals["ExpKill events\nidentifiable expiry, LRU, replacement, and other removals"]
+    Collector["Local collector\nHMACs tags and IDs, then calculates aggregates"]
+    Report["Report you inspect and share\nsummary plus allowlisted counter samples\nno raw tags or object IDs"]
 
-    Cache --> Stats --> Collector
-    Cache --> VSL --> Collector
-    Cache --> Expiry --> Collector
-    Collector --> Trace
+    Cache -->|"no VCL changes needed"| Counters
+    Cache -.->|"add the small VCL snippet"| Workload
+    Cache -.->|"when event collection is enabled"| Removals
+    Counters --> Collector
+    Workload --> Collector
+    Removals --> Collector
+    Collector --> Report
 ```
 
-## What the script collects
+## What your collection tells me
 
-At the interval you choose, the collector writes a gzip-compressed, allowlisted VSC snapshot. It keeps selected `MAIN`, XKey or Cachetag, and aggregate storage values under fixed names; backend, storage, namespace, VCL, and other operator-selected labels are omitted. Those snapshots show useful object, key, index-memory, eviction, and counter rates without copying every installed counter.
+At the interval you choose, the collector saves a compressed snapshot of selected VSC counters. It keeps the `MAIN`, XKey or Cachetag, and combined storage values that are useful for this work. It leaves out backend, storage, namespace, VCL, and other operator-chosen labels. These snapshots show how object counts, tag counts, index memory, evictions, and other counters change during the collection.
 
-If you add the small VCL snippet shown by `--print-vcl`, the collector also records cache fills, hard and soft purge requests with their reported match counts, and `ExpKill` removals where it can identify the object. It writes these results to `summary.json`:
+For the most useful report, add the small VCL logging snippet printed by `--print-vcl`. The collector can then record:
 
-- tags per object and objects per tag;
-- exact tag-set reuse;
-- tag lengths and duplicate-token counts;
-- object bytes, TTL, grace, and keep;
-- keys and matched objects per purge, split by hard/soft mode;
-- observable removal reasons and observed lifetimes.
+- the tags on each XKey cache fill or Cachetag registration attempt;
+- repeated tag sets, tag lengths, and duplicate tags;
+- object size, TTL, grace, and keep;
+- hard and soft purge requests;
+- matched-object counts from XKey or publication outcomes from Cachetag;
+- identifiable expiry, LRU, replacement, and purge removals;
+- for XKey, the observed time from insertion to removal.
 
-For interning decisions, the summary also crosses tag length with observed reuse and set size with exact-set reuse. It compares tag-string bytes across captured references with bytes across distinct observed tags, compares all object↔tag pairs with distinct set↔tag pairs, separates new from returning tags and sets, measures singleton churn, distinguishes recurring from single-use purge tags, and reports purge-to-next-fill timing where both edges are observed.
+This data answers the questions behind several possible Cachetag optimizations. The report shows whether long tags are reused enough to be worth interning, whether complete tag sets repeat, how many bytes repeated tag strings account for, and how often tags and tag sets appear only once. It also shows whether purge tags recur and, where both events were captured, how long it takes for a purged tag to appear again. For XKey that last measurement ends at the next fill; for Cachetag it ends at the next registration attempt.
 
-Cachetag mode does not pretend its API is XKey-shaped. It records `add()`/`add_header()` calls as registration attempts, then reports successful committed fills separately from aggregate `volatile_attached` and `purgemap_fellow_attr_objects_written` counter deltas. Cachetag purge result `-1` means the requested tag history was published, never a matched-object count. A `purge_header()` result of `-4` is recorded as “partial possible” with an unknown published-tag count because an earlier prefix may already have succeeded.
+Cachetag's API doesn't behave like XKey's, so the collector reports the two modes differently. In Cachetag mode, calls to `add()` and `add_header()` are registration attempts; they don't prove that an object was committed. Successful commits are reported separately using changes in the aggregate `volatile_attached` and `purgemap_fellow_attr_objects_written` counters. A Cachetag purge result of `-1` means the requested tag history was published, not that any particular number of objects matched. If `purge_header()` returns `-4`, an earlier prefix may already have succeeded, so the report marks the outcome as “partial possible” and leaves the published-tag count unknown.
 
-The event stream follows tagged backend responses seen while the collector is running. By default it is reduced to aggregates and deleted before the report is finalised. The summary deliberately separates all captured fills, observed removals, and captured inserts without a later identifiable removal. It labels true live inventory as unavailable: `xkey` can't list object-to-tag links that existed before collection started, and not every removal exposes an object ID. Every derived metric carries its included-record coverage, confidence classification, error bounds, and limitations instead of implying population-wide certainty.
+## What the report cannot tell me
 
-The collector is safe to leave unattended: one supervisor owns both log readers, serialises every event through one writer, rotates gzip-compressed trace segments, and stops at configured event, output, or free-disk limits. The defaults retain at most 10 million events, account for at most 2 GiB of managed output, keep at least 1 GiB free, and rotate after 64 MiB of uncompressed trace data. A finite 24-hour duration remains the default; `--duration 0` removes only the time limit, not the resource limits.
+The collector sees tagged backend responses only while it is running. It cannot discover object-to-tag links that were already in the cache, and some removals don't expose an object ID. It therefore never presents the result as a complete live-cache inventory.
 
-A finalised directory is not automatically a complete capture. The collector detects early `vinylncsa`/`vinyllog` exit, VSL overrun or abandonment diagnostics, parser rejection, queue loss, failed VSC snapshots, resource limits, interrupts, and truncated diagnostics. `manifest.json`, `capture-status.json`, and `summary.json` all carry the resulting state and coverage. An incomplete run also contains `COLLECTION_INCOMPLETE.txt` and exits non-zero, so automation cannot silently mistake a partial trace for complete evidence.
+For XKey, the report keeps captured fills, observed removals, and fills with no later identifiable removal in separate groups. For Cachetag, it keeps registration attempts separate from the aggregate committed-fill counters. Every calculated result states which records it includes, what can be concluded from them, and what remains unknown.
 
-Operator commands cover the whole local workflow: `--dry-run` shows the exact allowlist, limits, artifacts, exclusions, and absence of networking; `xkey_workload_report.py inspect` checks completeness and privacy; `summarize` prints the small decision view; `redact` makes an aggregate-only copy; and guarded `delete` requires the collection manifest plus an exact confirmation token. There is deliberately no upload command.
+## Safe collection and honest failures
+
+The collection phase is designed to run unattended. One supervisor reads both logs and writes events through a single writer. It compresses and rotates trace segments, and it stops at the configured event, output, or free-disk limits.
+
+By default, a run:
+
+- lasts 24 hours;
+- retains at most 10 million events;
+- accounts for at most 2 GiB of managed output;
+- keeps at least 1 GiB of disk space free;
+- rotates after 64 MiB of uncompressed trace data.
+
+Setting `--duration 0` removes only the time limit. The resource limits still apply.
+
+When it builds the final report, the collector reads the saved events one at a time, but it still has to remember the objects, tags, and tag sets it has seen. A very large workload, especially one with many different tags, can therefore use a lot of memory during this final step. If that is likely, lower `--max-events` or increase `--event-sample-rate`.
+
+A result directory isn't automatically proof of a complete run. The collector detects log readers that exit early, VSL overrun or abandonment messages, rejected input, queue loss, failed VSC snapshots, resource limits, interrupts, and truncated diagnostics. It records the result in `manifest.json`, `capture-status.json`, and `summary.json`. An incomplete run also contains `COLLECTION_INCOMPLETE.txt` and exits non-zero, so scripts cannot silently treat partial data as a complete collection.
+
+The local tools cover the full report lifecycle. `--dry-run` shows the counter allowlist, principal resource limits, output files, privacy exclusions, and confirms that the collector has no network or upload step. `xkey_workload_report.py inspect` checks completeness and privacy, `summarize` prints the main results, `redact` makes an aggregate-only copy, and `delete` removes only a collection that contains a manifest and matches the exact confirmation token. Nothing uploads a report; you inspect it and decide whether to share it.
 
 ## Privacy
 
-I take your privacy seriously. The VCL writes raw tags only to the cache's in-memory VSL. The default final report contains aggregates, normalized allowlisted counters, relative one-hour workload buckets, and day-level start/end buckets. It contains no URLs, raw or pseudonymous tags, object IDs, VXIDs, exact timestamps, top-tag identifiers, request headers, arbitrary VSC labels, or HMAC key.
+The VCL snippet writes raw tags only to the cache's in-memory VSL. By default, the finished report contains aggregates, normalized allowlisted counters, workload counts in relative one-hour buckets, and start and end dates rounded to the day. It does not contain URLs, raw or pseudonymous tags, object IDs, VXIDs, exact timestamps, top-tag identifiers, request headers, arbitrary VSC labels, or the HMAC key.
 
-The default HMAC correlation key is generated in memory for one run and then lost. `--retain-event-trace` explicitly keeps rotated HMAC event segments containing pseudonymous relationships, exact timestamps, VXIDs, and the diagnostic node label; treat that output as privacy-sensitive. `--retain-diagnostics` similarly keeps tool stderr. `--hmac-key-file` is an additional explicit choice for cross-run diagnostic correlation and is unnecessary for routine aggregate reports.
+The collector generates its default HMAC correlation key in memory for one run, then discards it. You only need `--hmac-key-file` when you have chosen to retain diagnostic event traces and need to compare pseudonymous IDs across runs.
 
-The collector refuses to reuse an existing output path, creates the result directory with mode `0700`, and creates its files with mode `0600`. This prevents accidental overwrite and limits access to the collecting account.
+Two options deliberately retain more sensitive diagnostic data:
 
-The routine counter snapshots expose only fixed allowlisted names, but please still inspect any report before sharing. Diagnostic artifacts are deliberately not part of the normal shareable result.
+- `--retain-event-trace` keeps compressed HMAC event segments containing pseudonymous relationships, exact timestamps, VXIDs, and the diagnostic node label;
+- `--retain-diagnostics` keeps stderr from the cache tools.
+
+Treat either output as private. Neither is included in a normal shareable report.
+
+The collector refuses to reuse an existing output path. It creates the result directory with mode `0700` and its files with mode `0600`, which prevents accidental overwrites and limits access to the collecting account.
+
+Counter snapshots contain only fixed allowlisted names, but please inspect every report before sharing it.
 
 ## Installation
 
-See [INSTALL.md](INSTALL.md) for prerequisites, VCL setup, collection, and sharing instructions.
+See [INSTALL.md](INSTALL.md) for prerequisites, the VCL snippet, collection examples, and the steps for inspecting and sharing a report.
